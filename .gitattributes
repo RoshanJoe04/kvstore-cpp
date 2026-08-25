@@ -1,0 +1,3 @@
+# Normalize all text to LF in the repository and on checkout.
+# This project targets Linux; shell scripts must never carry CRLF.
+* text=auto eol=lf

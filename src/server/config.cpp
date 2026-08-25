@@ -1,0 +1,94 @@
+#include "server/config.h"
+
+#include <getopt.h>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+
+namespace kv {
+
+const char* fsync_policy_name(FsyncPolicy p) {
+  switch (p) {
+    case FsyncPolicy::Always: return "always";
+    case FsyncPolicy::Interval: return "interval";
+    case FsyncPolicy::Never: return "never";
+  }
+  return "?";
+}
+
+void print_usage(const char* prog) {
+  std::cerr <<
+      "usage: " << prog << " [options]\n"
+      "\n"
+      "options:\n"
+      "  --port PORT                listen port (default 7379)\n"
+      "  --bind ADDR                bind address (default 127.0.0.1)\n"
+      "  --threads N                worker threads (default: hardware_concurrency)\n"
+      "  --shards K                 storage shards (default: 2 * threads)\n"
+      "  --wal-path PATH            write-ahead log path (default wal.log)\n"
+      "  --no-wal                   disable the write-ahead log (volatile mode)\n"
+      "  --fsync always|interval|never\n"
+      "                             fsync policy (default interval)\n"
+      "  --fsync-interval-ms N      batch fsync period (default 10)\n"
+      "  --max-key-len N            max key length in bytes (default 1048576)\n"
+      "  --max-value-len N          max value length in bytes (default 16777216)\n"
+      "  -h, --help                 show this help\n";
+}
+
+static unsigned parse_uint(const char* s, const char* flag) {
+  char* end = nullptr;
+  long long v = std::strtoll(s, &end, 10);
+  if (end == s || *end != '\0' || v < 0) {
+    std::cerr << "kvserver: invalid value for " << flag << ": '" << s << "'\n";
+    std::exit(2);
+  }
+  return static_cast<unsigned>(v);
+}
+
+bool parse_args(int argc, char** argv, Config& out) {
+  static const struct option long_opts[] = {
+      {"port", required_argument, nullptr, 'p'},
+      {"bind", required_argument, nullptr, 'b'},
+      {"threads", required_argument, nullptr, 't'},
+      {"shards", required_argument, nullptr, 's'},
+      {"wal-path", required_argument, nullptr, 'w'},
+      {"no-wal", no_argument, nullptr, 'W'},
+      {"fsync", required_argument, nullptr, 'f'},
+      {"fsync-interval-ms", required_argument, nullptr, 'i'},
+      {"max-key-len", required_argument, nullptr, 'k'},
+      {"max-value-len", required_argument, nullptr, 'v'},
+      {"help", no_argument, nullptr, 'h'},
+      {nullptr, 0, nullptr, 0},
+  };
+
+  int c;
+  while ((c = getopt_long(argc, argv, "h", long_opts, nullptr)) != -1) {
+    switch (c) {
+      case 'p': out.port = static_cast<int>(parse_uint(optarg, "--port")); break;
+      case 'b': out.bind = optarg; break;
+      case 't': out.threads = parse_uint(optarg, "--threads"); break;
+      case 's': out.shards = parse_uint(optarg, "--shards"); break;
+      case 'w': out.wal_path = optarg; break;
+      case 'W': out.wal_enabled = false; break;
+      case 'f': {
+        if (std::strcmp(optarg, "always") == 0) out.fsync = FsyncPolicy::Always;
+        else if (std::strcmp(optarg, "interval") == 0) out.fsync = FsyncPolicy::Interval;
+        else if (std::strcmp(optarg, "never") == 0) out.fsync = FsyncPolicy::Never;
+        else {
+          std::cerr << "kvserver: unknown --fsync policy '" << optarg
+                    << "' (expected always|interval|never)\n";
+          return false;
+        }
+        break;
+      }
+      case 'i': out.fsync_interval_ms = parse_uint(optarg, "--fsync-interval-ms"); break;
+      case 'k': out.max_key_len = parse_uint(optarg, "--max-key-len"); break;
+      case 'v': out.max_value_len = parse_uint(optarg, "--max-value-len"); break;
+      case 'h': print_usage(argv[0]); std::exit(0);
+      default: return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace kv
