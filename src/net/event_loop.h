@@ -19,9 +19,10 @@ class EventLoop {
   bool mod(int fd, uint32_t events, void* ctx);
   bool del(int fd);
 
-  // Waits up to timeout_ms (-1 = forever) and appends ready events to `out`.
-  // `out` is cleared first. Returns the number of events, or -1 on error with
-  // errno set (EINTR is returned as -1 as well; callers retry).
+  // Waits up to timeout_ms (-1 = forever) and writes ready events into the
+  // first N slots of `out`, which must be pre-sized (its size is maxevents and
+  // is never changed). Returns N, or -1 on error with errno set (EINTR is
+  // returned as -1 as well; callers retry).
   int wait(std::vector<epoll_event>* out, int timeout_ms);
 
  private:

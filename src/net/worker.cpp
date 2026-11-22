@@ -69,7 +69,13 @@ void Worker::register_pending() {
       ::close(fd);  // worker is shutting down or fd is broken
       continue;
     }
-    connections_.emplace(fd, std::move(c));
+    if (!connections_.emplace(fd, std::move(c)).second) {
+      // Must never happen (closed fds are reaped first); if it does, do not
+      // leave epoll holding a pointer to a destroyed Connection.
+      loop_.del(fd);
+      ::close(fd);
+      continue;
+    }
     stats_->total_connections.fetch_add(1, std::memory_order_relaxed);
     stats_->active_connections.fetch_add(1, std::memory_order_relaxed);
   }
@@ -86,15 +92,21 @@ void Worker::run() {
       std::perror("kvserver: epoll_wait");
       break;
     }
+    bool woken = false;
     for (int i = 0; i < n; ++i) {
       void* ctx = events[i].data.ptr;
       if (ctx == this) {
-        // Wake event: drain the counter and pick up newly adopted fds.
+        // Wake event: drain the counter now, but register the new fds only
+        // after reap_closed() below. A connection closed earlier in this
+        // batch frees its fd number, and the acceptor may already have been
+        // handed that same number for a new client. Registering it before
+        // the old entry is erased made connections_.emplace() fail, destroying
+        // the new Connection while epoll still pointed at it (use-after-free).
         uint64_t cnt = 0;
         while (::read(wake_fd_, &cnt, sizeof(cnt)) ==
                static_cast<ssize_t>(sizeof(cnt))) {
         }
-        register_pending();
+        woken = true;
         continue;
       }
       auto* c = static_cast<Connection*>(ctx);
@@ -103,6 +115,9 @@ void Worker::run() {
       }
     }
     reap_closed();
+    if (woken) {
+      register_pending();
+    }
   }
 
   for (auto& kv : connections_) {
@@ -110,6 +125,13 @@ void Worker::run() {
     ::close(kv.first);
   }
   connections_.clear();
+
+  // Connections handed over but never registered would otherwise leak.
+  std::lock_guard<std::mutex> lock(pending_mtx_);
+  for (int fd : pending_fds_) {
+    ::close(fd);
+  }
+  pending_fds_.clear();
 }
 
 void Worker::service_event(Connection* c, uint32_t ev) {

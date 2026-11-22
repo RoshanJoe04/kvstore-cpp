@@ -73,6 +73,7 @@ if(KV_BUILD_TESTS)
     tests/unit/storage_test.cpp
     tests/unit/protocol_test.cpp
     tests/unit/wal_test.cpp
+    tests/unit/regression_test.cpp
   )
   target_link_libraries(unit_tests PRIVATE kv_core)
   target_include_directories(unit_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/third_party)

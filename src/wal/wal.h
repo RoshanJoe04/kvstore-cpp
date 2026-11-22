@@ -74,8 +74,11 @@ class Writer {
   // Stop the flusher after flushing what is queued. Called by the dtor too.
   void close();
 
-  void log_set(std::string_view key, std::string_view value);
-  void log_del(std::string_view key);
+  // Return false if the record was NOT logged (writer broken or closing) or,
+  // under Always, if it could not be made durable. Callers must not apply or
+  // acknowledge a write for which this returns false.
+  bool log_set(std::string_view key, std::string_view value);
+  bool log_del(std::string_view key);
 
   // Sequence number known to be written (and fsynced unless policy==Never).
   uint64_t flushed_seq() const noexcept {
@@ -83,9 +86,9 @@ class Writer {
   }
 
   // True if the writer hit an unrecoverable file error (e.g. ENOSPC); all
-  // further log_* calls are silent no-ops.
+  // further log_* calls return false.
   bool broken() const noexcept { return broken_.load(std::memory_order_acquire); }
-  const std::string& error() const noexcept { return error_; }
+  std::string error() const;
 
  private:
   struct Staged {
@@ -93,9 +96,9 @@ class Writer {
     uint64_t seq;
   };
 
-  void log_record(uint8_t op, std::string_view key, std::string_view value);
+  bool log_record(uint8_t op, std::string_view key, std::string_view value);
   void flusher_loop();
-  void fail_locked(const char* msg);
+  void fail(const char* msg);
 
   const std::string path_;
   const FsyncPolicy policy_;
@@ -104,7 +107,7 @@ class Writer {
   int fd_ = -1;
   std::thread thread_;
 
-  std::mutex mtx_;
+  mutable std::mutex mtx_;
   std::condition_variable cv_data_;   // wakes flusher
   std::condition_variable cv_ack_;    // wakes Always-policy waiters
   std::vector<Staged> queue_;
@@ -113,7 +116,7 @@ class Writer {
 
   std::atomic<uint64_t> flushed_seq_{0};
   std::atomic<bool> broken_{false};
-  std::string error_;
+  std::string error_;  // guarded by mtx_
 };
 
 }  // namespace kv::wal
