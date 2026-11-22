@@ -1,6 +1,8 @@
 #include "server/config.h"
 
 #include <getopt.h>
+
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -35,14 +37,21 @@ void print_usage(const char* prog) {
       "  -h, --help                 show this help\n";
 }
 
-static unsigned parse_uint(const char* s, const char* flag) {
+// Parses a decimal integer in [0, max]. Rejects junk, negatives, and values
+// that would silently wrap when narrowed (e.g. --port 70000 -> 4464).
+static bool parse_uint(const char* s, const char* flag, unsigned long long max,
+                       unsigned long long& out) {
+  errno = 0;
   char* end = nullptr;
-  long long v = std::strtoll(s, &end, 10);
-  if (end == s || *end != '\0' || v < 0) {
-    std::cerr << "kvserver: invalid value for " << flag << ": '" << s << "'\n";
-    std::exit(2);
+  const long long v = std::strtoll(s, &end, 10);
+  if (end == s || *end != '\0' || v < 0 || errno == ERANGE ||
+      static_cast<unsigned long long>(v) > max) {
+    std::cerr << "kvserver: invalid value for " << flag << ": '" << s
+              << "' (expected 0.." << max << ")\n";
+    return false;
   }
-  return static_cast<unsigned>(v);
+  out = static_cast<unsigned long long>(v);
+  return true;
 }
 
 bool parse_args(int argc, char** argv, Config& out) {
@@ -61,13 +70,27 @@ bool parse_args(int argc, char** argv, Config& out) {
       {nullptr, 0, nullptr, 0},
   };
 
+  constexpr unsigned long long kMaxThreads = 1024;
+  constexpr unsigned long long kMaxShards = 1u << 16;
+  constexpr unsigned long long kMaxU32 = 0xFFFFFFFFull;
+
   int c;
+  unsigned long long n = 0;
   while ((c = getopt_long(argc, argv, "h", long_opts, nullptr)) != -1) {
     switch (c) {
-      case 'p': out.port = static_cast<int>(parse_uint(optarg, "--port")); break;
+      case 'p':
+        if (!parse_uint(optarg, "--port", 65535, n)) return false;
+        out.port = static_cast<int>(n);
+        break;
       case 'b': out.bind = optarg; break;
-      case 't': out.threads = parse_uint(optarg, "--threads"); break;
-      case 's': out.shards = parse_uint(optarg, "--shards"); break;
+      case 't':
+        if (!parse_uint(optarg, "--threads", kMaxThreads, n)) return false;
+        out.threads = static_cast<unsigned>(n);
+        break;
+      case 's':
+        if (!parse_uint(optarg, "--shards", kMaxShards, n)) return false;
+        out.shards = static_cast<unsigned>(n);
+        break;
       case 'w': out.wal_path = optarg; break;
       case 'W': out.wal_enabled = false; break;
       case 'f': {
@@ -81,9 +104,19 @@ bool parse_args(int argc, char** argv, Config& out) {
         }
         break;
       }
-      case 'i': out.fsync_interval_ms = parse_uint(optarg, "--fsync-interval-ms"); break;
-      case 'k': out.max_key_len = parse_uint(optarg, "--max-key-len"); break;
-      case 'v': out.max_value_len = parse_uint(optarg, "--max-value-len"); break;
+      case 'i':
+        // 0 would make the interval flusher spin without ever sleeping.
+        if (!parse_uint(optarg, "--fsync-interval-ms", 60000, n)) return false;
+        out.fsync_interval_ms = n == 0 ? 1u : static_cast<unsigned>(n);
+        break;
+      case 'k':
+        if (!parse_uint(optarg, "--max-key-len", kMaxU32, n)) return false;
+        out.max_key_len = static_cast<unsigned>(n);
+        break;
+      case 'v':
+        if (!parse_uint(optarg, "--max-value-len", kMaxU32, n)) return false;
+        out.max_value_len = static_cast<unsigned>(n);
+        break;
       case 'h': print_usage(argv[0]); std::exit(0);
       default: return false;
     }

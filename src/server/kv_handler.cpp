@@ -1,10 +1,15 @@
 #include "server/kv_handler.h"
 
+#include <algorithm>
 #include <cstdio>
 
 #include "version.h"
 
 namespace kv {
+
+namespace {
+constexpr const char* kWalFailedMsg = "write-ahead log unavailable";
+}  // namespace
 
 void KvHandler::handle(const protocol::Request& req, std::vector<char>* out,
                        bool* quit) {
@@ -28,7 +33,11 @@ void KvHandler::handle(const protocol::Request& req, std::vector<char>* out,
       std::string value(req.value);
       if (wal_ != nullptr) {
         std::lock_guard<std::mutex> lock(apply_mtx_);
-        wal_->log_set(key, value);
+        if (!wal_->log_set(key, value)) {
+          // Never acknowledge (or apply) a write that is not in the log.
+          protocol::encode_response(*out, Status::Error, kWalFailedMsg);
+          break;
+        }
         store_->set(key, std::move(value));
       } else {
         store_->set(key, std::move(value));
@@ -42,7 +51,10 @@ void KvHandler::handle(const protocol::Request& req, std::vector<char>* out,
       bool removed = false;
       if (wal_ != nullptr) {
         std::lock_guard<std::mutex> lock(apply_mtx_);
-        wal_->log_del(key);
+        if (!wal_->log_del(key)) {
+          protocol::encode_response(*out, Status::Error, kWalFailedMsg);
+          break;
+        }
         removed = store_->del(key);
       } else {
         removed = store_->del(key);
@@ -91,7 +103,7 @@ void KvHandler::do_stats(std::vector<char>* out) {
       "wal_flushed_seq %llu\n",
       kv::kv_version_string(),
       static_cast<unsigned long long>(stats_->uptime_seconds()),
-      cfg_->threads == 0 ? 0u : cfg_->threads,
+      cfg_->threads,
       store_->shard_count(),
       store_->size(),
       static_cast<unsigned long long>(stats_->gets.load()),
@@ -104,10 +116,14 @@ void KvHandler::do_stats(std::vector<char>* out) {
       wal_ != nullptr
           ? static_cast<unsigned long long>(wal_->flushed_seq())
           : 0ULL);
-  if (n > 0) {
-    protocol::encode_response(*out, protocol::Status::Ok,
-                              std::string_view(buf, static_cast<size_t>(n)));
+  if (n < 0) {
+    protocol::encode_response(*out, protocol::Status::Error, "stats failed");
+    return;
   }
+  // snprintf returns the length it *wanted*; never read past the buffer.
+  const size_t len = std::min(static_cast<size_t>(n), sizeof(buf) - 1);
+  protocol::encode_response(*out, protocol::Status::Ok,
+                            std::string_view(buf, len));
 }
 
 }  // namespace kv

@@ -14,10 +14,6 @@
 
 namespace {
 
-volatile sig_atomic_t g_stop = 0;
-
-void on_signal(int) { g_stop = 1; }
-
 unsigned resolve_threads(unsigned cfg_threads) {
   if (cfg_threads != 0) {
     return cfg_threads;
@@ -31,19 +27,31 @@ unsigned resolve_threads(unsigned cfg_threads) {
 int main(int argc, char** argv) {
   kv::Config cfg;
   if (!kv::parse_args(argc, argv, cfg)) {
+    kv::print_usage(argv[0]);
     return 2;
   }
 
   ::signal(SIGPIPE, SIG_IGN);
 
-  struct sigaction sa{};
-  sa.sa_handler = on_signal;
-  ::sigemptyset(&sa.sa_mask);
-  ::sigaction(SIGINT, &sa, nullptr);
-  ::sigaction(SIGTERM, &sa, nullptr);
+  // Block SIGINT/SIGTERM in this thread BEFORE any other thread exists, so
+  // every thread inherits the mask and the signal stays pending until the
+  // sigwait() below consumes it. Previously a flag-setting handler plus
+  // `while (!flag) pause();` was used, which has two holes: a signal arriving
+  // between the flag check and pause() is lost (pause then sleeps forever),
+  // and POSIX lets the kernel run the handler on any thread, in which case
+  // main's pause() is never interrupted. sigwait() has neither problem.
+  sigset_t stop_set;
+  ::sigemptyset(&stop_set);
+  ::sigaddset(&stop_set, SIGINT);
+  ::sigaddset(&stop_set, SIGTERM);
+  ::pthread_sigmask(SIG_BLOCK, &stop_set, nullptr);
 
   const unsigned threads = resolve_threads(cfg.threads);
   const unsigned shards = cfg.shards != 0 ? cfg.shards : threads * 2;
+  // Record the resolved values so STATS reports what is actually running
+  // (it printed "threads 0" whenever the default thread count was used).
+  cfg.threads = threads;
+  cfg.shards = shards;
 
   kv::ServerStats stats;
   kv::storage::ShardedMap store(shards);
@@ -89,8 +97,8 @@ int main(int argc, char** argv) {
               static_cast<unsigned>(server.port()), threads, shards);
   std::fflush(stdout);
 
-  while (g_stop == 0) {
-    ::pause();
+  int sig = 0;
+  while (::sigwait(&stop_set, &sig) != 0) {
   }
 
   std::printf("kvserver: shutting down\n");
