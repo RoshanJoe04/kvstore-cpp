@@ -237,7 +237,7 @@ void Writer::close() {
 }
 
 // Caller must NOT hold mtx_. Setting the flag and notifying under the mutex
-// guarantees a log_record() waiter cannot miss the wakeup.
+// guarantees a wait_durable() waiter cannot miss the wakeup.
 void Writer::fail(const char* msg) {
   {
     std::lock_guard<std::mutex> lock(mtx_);
@@ -254,10 +254,10 @@ std::string Writer::error() const {
   return error_;
 }
 
-bool Writer::log_record(uint8_t op, std::string_view key,
-                        std::string_view value) {
+uint64_t Writer::enqueue(uint8_t op, std::string_view key,
+                         std::string_view value) {
   if (broken_.load(std::memory_order_acquire)) {
-    return false;
+    return 0;
   }
 
   Staged s;
@@ -267,32 +267,48 @@ bool Writer::log_record(uint8_t op, std::string_view key,
   {
     std::lock_guard<std::mutex> lock(mtx_);
     if (stop_) {
-      return false;  // closing: not logged
+      return 0;  // closing: not logged
     }
     my_seq = ++next_seq_;
     s.seq = my_seq;
     queue_.push_back(std::move(s));
   }
   cv_data_.notify_one();
+  return my_seq;
+}
 
+bool Writer::wait_durable(uint64_t seq) {
+  if (seq == 0) {
+    return false;  // never logged
+  }
   if (policy_ != FsyncPolicy::Always) {
     return true;  // queued; a later I/O failure shows up via broken()
   }
   // Group-commit wait: released when this record's batch has been fsynced.
+  // Every caller blocked here while one fdatasync runs is covered by the
+  // next one, which is what lets concurrent writers share a sync.
   std::unique_lock<std::mutex> lock(mtx_);
   cv_ack_.wait(lock, [&] {
-    return flushed_seq_.load(std::memory_order_acquire) >= my_seq ||
+    return flushed_seq_.load(std::memory_order_acquire) >= seq ||
            broken_.load(std::memory_order_acquire);
   });
-  return flushed_seq_.load(std::memory_order_acquire) >= my_seq;
+  return flushed_seq_.load(std::memory_order_acquire) >= seq;
+}
+
+uint64_t Writer::enqueue_set(std::string_view key, std::string_view value) {
+  return enqueue(kOpSet, key, value);
+}
+
+uint64_t Writer::enqueue_del(std::string_view key) {
+  return enqueue(kOpDel, key, {});
 }
 
 bool Writer::log_set(std::string_view key, std::string_view value) {
-  return log_record(kOpSet, key, value);
+  return wait_durable(enqueue_set(key, value));
 }
 
 bool Writer::log_del(std::string_view key) {
-  return log_record(kOpDel, key, {});
+  return wait_durable(enqueue_del(key));
 }
 
 void Writer::flusher_loop() {
@@ -305,7 +321,9 @@ void Writer::flusher_loop() {
   // so a slow disk never blocks producers).
   auto sync_unlocked = [&]() -> bool {
     const bool ok = ::fdatasync(fd_) == 0;
-    if (!ok) {
+    if (ok) {
+      syncs_.fetch_add(1, std::memory_order_relaxed);
+    } else {
       fail("fdatasync failed");
     }
     unsynced_writes = false;

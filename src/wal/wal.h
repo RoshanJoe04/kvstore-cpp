@@ -50,15 +50,20 @@ struct ReplayResult {
 // invalid/torn record. Never throws on malformed input.
 ReplayResult replay(const std::string& path, const ReplayFn& cb);
 
-// Group-commit WAL writer. Callers append records via log_set/log_del; a
-// single flusher thread batches whatever is queued into one write() (and one
-// fdatasync() under Always), giving concurrent callers group-commit
-// semantics. With policy == Always, log_* blocks until the record is durable.
+// Group-commit WAL writer. Callers append records via log_set/log_del (or the
+// two-step enqueue_* + wait_durable); a single flusher thread batches whatever
+// is queued into one write() (and one fdatasync() under Always), giving
+// concurrent callers group-commit semantics. With policy == Always, log_* and
+// wait_durable block until the record is durable.
 //
 // Ordering: records appear in the file in enqueue order (sequence numbers are
 // assigned under the queue lock). Callers that must keep apply-order identical
-// to log-order should serialize their {log + apply} sections externally (the
-// server's KvHandler does this).
+// to log-order should serialize their enqueue calls externally and apply in
+// the same order (the server's KvHandler does this).
+//
+// Group commit only happens if several records are queued while a sync is in
+// flight, so callers must NOT hold a lock that other writers need while they
+// wait for durability -- enqueue under the lock, wait outside it.
 class Writer {
  public:
   Writer(std::string path, FsyncPolicy policy, unsigned interval_ms);
@@ -77,8 +82,24 @@ class Writer {
   // Return false if the record was NOT logged (writer broken or closing) or,
   // under Always, if it could not be made durable. Callers must not apply or
   // acknowledge a write for which this returns false.
+  // Equivalent to wait_durable(enqueue_*(...)).
   bool log_set(std::string_view key, std::string_view value);
   bool log_del(std::string_view key);
+
+  // Two-step form of log_*: enqueue returns the record's sequence number
+  // (always > 0), or 0 if it was NOT logged (writer broken or closing).
+  // wait_durable(seq) returns true once the record may be acknowledged:
+  // immediately for Interval/Never, after its batch is fdatasynced for
+  // Always. It returns false for seq == 0 or if the record could not be made
+  // durable. Never call wait_durable while holding a lock other writers need.
+  uint64_t enqueue_set(std::string_view key, std::string_view value);
+  uint64_t enqueue_del(std::string_view key);
+  bool wait_durable(uint64_t seq);
+
+  // Number of successful fdatasync() calls so far (observability / tests).
+  uint64_t sync_count() const noexcept {
+    return syncs_.load(std::memory_order_relaxed);
+  }
 
   // Sequence number known to be written (and fsynced unless policy==Never).
   uint64_t flushed_seq() const noexcept {
@@ -96,7 +117,7 @@ class Writer {
     uint64_t seq;
   };
 
-  bool log_record(uint8_t op, std::string_view key, std::string_view value);
+  uint64_t enqueue(uint8_t op, std::string_view key, std::string_view value);
   void flusher_loop();
   void fail(const char* msg);
 
@@ -116,6 +137,7 @@ class Writer {
 
   std::atomic<uint64_t> flushed_seq_{0};
   std::atomic<bool> broken_{false};
+  std::atomic<uint64_t> syncs_{0};
   std::string error_;  // guarded by mtx_
 };
 

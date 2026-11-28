@@ -1,5 +1,8 @@
 #pragma once
 
+#include <condition_variable>
+#include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 
@@ -17,8 +20,18 @@ namespace kv {
 // atomics in ServerStats.
 //
 // Durability: when a WAL writer is attached, SET/DEL are logged *before*
-// being applied to the map, and the {log, apply} pair is serialized through
-// apply_mtx_ so the map's post-recovery state always matches WAL order.
+// being applied to the map, and a write is applied (and acknowledged) only
+// once the WAL says it may be: immediately for interval/never, after its
+// batch is fdatasynced for always. Map apply order always equals WAL order,
+// so the post-recovery state matches what clients observed.
+//
+// Two locks keep that order without serializing the durability wait:
+//   apply_mtx_  held only to enqueue the record and take a ticket, so ticket
+//               order == WAL order. Never held while waiting for a sync --
+//               otherwise no other writer could enqueue during an fsync and
+//               group commit could never batch anything.
+//   turn_mtx_   a ticket turnstile: writers apply strictly in ticket order
+//               after their durability wait returns.
 class KvHandler : public net::RequestHandler {
  public:
   KvHandler(storage::ShardedMap* store, const Config* cfg, ServerStats* stats,
@@ -30,13 +43,23 @@ class KvHandler : public net::RequestHandler {
 
  private:
   void do_stats(std::vector<char>* out);
+  // Logs one mutation, waits for durability outside apply_mtx_, then runs
+  // `apply` in WAL order. Returns false (nothing applied) if the write could
+  // not be logged durably.
+  bool log_then_apply(uint8_t op, const std::string& key,
+                      const std::string& value,
+                      const std::function<void()>& apply);
 
   storage::ShardedMap* store_;
   const Config* cfg_;
   ServerStats* stats_;
   wal::Writer* wal_;
-  // Serializes {WAL log, map apply} so WAL order == apply order.
+  // Orders {WAL enqueue, ticket}; see the class comment.
   std::mutex apply_mtx_;
+  uint64_t next_ticket_ = 0;  // guarded by apply_mtx_
+  std::mutex turn_mtx_;
+  std::condition_variable turn_cv_;
+  uint64_t now_serving_ = 0;  // guarded by turn_mtx_
 };
 
 }  // namespace kv

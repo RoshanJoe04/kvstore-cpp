@@ -106,16 +106,36 @@ Replay never throws on malformed input; it reports the valid prefix end.
 
 ### Ordering: log-before-apply
 
-**Decision:** a mutating request is logged first, then applied to the map;
-the client is acknowledged only after both (and after the fsync policy's
-barrier when applicable).
+**Decision:** a mutating request is logged first, then applied to the map
+once the fsync policy allows it to be acknowledged (immediately for
+`interval`/`never`, after its batch's `fdatasync` for `always`); the client
+is acknowledged after the apply. A write is never visible to readers before
+it may be acknowledged, and a write that could not be logged is never
+applied.
 
 The subtle requirement: **WAL order must equal apply order.** Two
 concurrent SETs of the same key that logged in order (A, B) but applied in
 order (B, A) would leave the map holding A while any replay produces B —
 silent divergence between pre-crash and post-crash state. `KvHandler`
-therefore serializes `{log, apply}` under a dedicated mutex. GETs remain
-fully parallel.
+enforces it with two short critical sections:
+
+1. `apply_mtx_` covers only *enqueue the record + take a ticket*, so ticket
+   order is exactly WAL order.
+2. The durability wait happens with **no handler lock held**.
+3. A ticket turnstile (`turn_mtx_` + condvar) then applies writes strictly in
+   ticket order. Every ticket holder advances the turnstile, even if its
+   write failed, so nobody waits forever. The flusher publishes durability as
+   a prefix of sequence numbers, so a later ticket is never ready before an
+   earlier one and the turnstile cannot deadlock.
+
+GETs remain fully parallel.
+
+An earlier version held `apply_mtx_` across the whole `{log, apply}` pair.
+Under `always`, `log_set()` blocks until `fdatasync` returns, so no other
+writer could even enqueue during a sync: every SET paid for its own fsync and
+group commit never happened through the server. A regression test
+(`concurrent SETs under fsync=always share fdatasyncs`) pins this down: it
+counts fdatasyncs and checks the live map equals a replay of the log.
 
 **Alternatives rejected:**
 - *Apply-then-log*: a crash between apply and log loses acknowledged data —
@@ -134,8 +154,12 @@ drains the entire queue into one contiguous `write()` followed by one
 `fdatasync()` when policy demands durability, then publishes the flushed
 sequence number. Under `fsync=always`, callers block until their sequence is
 published — concurrent writers therefore share syncs automatically
-(classic group commit), which is why the always-policy sweep sustains
-~18k writes/s rather than ~1/(fsync latency).
+(classic group commit). This only works if callers do not hold a lock that
+other writers need while they wait, which is why `Writer` exposes the
+two-step `enqueue_set/enqueue_del` + `wait_durable(seq)` API alongside the
+blocking `log_set/log_del`. On one WSL2 box, fixing the handler to wait
+outside its lock raised `fsync=always` throughput 3.6–3.9× (≈900 → ≈3,300
+ops/s, 50/50, 8 and 32 clients).
 
 Policy semantics:
 - `always` — ack ⇒ record is on stable storage (fdatasync completed).
@@ -169,7 +193,8 @@ are additionally injected post-mortem in a third of cycles.
 | WAL seq | `atomic<uint64_t>` release/acquire | published post-fsync |
 | Conn adoption | mutex + vector + eventfd | acceptor → worker hand-off |
 | Stats | relaxed atomics | monotonic counters |
-| Handler apply | `std::mutex` | serializes {log, apply} only |
+| Handler enqueue | `std::mutex` (`apply_mtx_`) | WAL enqueue + ticket only, never held across a sync |
+| Handler apply order | mutex + condvar turnstile | applies writes in WAL order after durability |
 
 No lock is held across I/O except the WAL flusher's deliberate unlock around
 `write()/fdatasync()`, which exists precisely so slow disks don't stall

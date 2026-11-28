@@ -7,8 +7,10 @@
 #include <sys/eventfd.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cstdint>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "catch.hpp"
@@ -187,6 +189,83 @@ TEST_CASE("SET is refused with an error once the WAL is broken",
   REQUIRE_FALSE(store.get("k", out));  // not applied either
   REQUIRE(run(kv::protocol::Opcode::Del, "k", "") ==
           kv::protocol::Status::Error);
+}
+
+// Bug: KvHandler held apply_mtx_ across log_set(), and under fsync=always
+// log_set() blocks until fdatasync completes. Other writers could not even
+// enqueue while a sync was in flight, so every SET paid for its own
+// fdatasync and group commit never happened through the server.
+// The fix must also keep apply order == WAL order (checked by replaying the
+// log and comparing it with the live map).
+TEST_CASE("concurrent SETs under fsync=always share fdatasyncs",
+          "[regression][wal][handler]") {
+  const std::string path = tmp_path("groupcommit");
+  FileCleanup cleanup(path);
+  constexpr int kThreads = 8;
+  constexpr int kPerThread = 40;
+  constexpr int kKeys = 5;  // few keys: concurrent SETs collide on purpose
+
+  kv::storage::ShardedMap store(4);
+  kv::Config cfg;
+  kv::ServerStats stats;
+  uint64_t syncs = 0;
+  {
+    kv::wal::Writer w(path, kv::FsyncPolicy::Always, 10);
+    REQUIRE(w.open(nullptr, nullptr));
+    kv::KvHandler h(&store, &cfg, &stats, &w);
+
+    std::atomic<int> not_ok{0};
+    std::vector<std::thread> pool;
+    for (int t = 0; t < kThreads; ++t) {
+      pool.emplace_back([&, t] {
+        for (int i = 0; i < kPerThread; ++i) {
+          const std::string key = "k" + std::to_string(i % kKeys);
+          const std::string val = std::to_string(t) + ":" + std::to_string(i);
+          std::vector<char> wire;
+          kv::protocol::encode_request(wire, kv::protocol::Opcode::Set, 0, key,
+                                       val);
+          kv::protocol::FrameParser p(1024, 1024);
+          p.append(wire.data(), wire.size());
+          auto req = p.next();
+          std::vector<char> out;
+          bool quit = false;
+          h.handle(*req, &out, &quit);
+          size_t used = 0;
+          auto resp = kv::protocol::decode_response(out.data(), out.size(), used);
+          if (!resp.valid || resp.status != kv::protocol::Status::Ok) {
+            ++not_ok;
+          }
+        }
+      });
+    }
+    for (std::thread& th : pool) th.join();
+    REQUIRE(not_ok.load() == 0);
+    syncs = w.sync_count();
+  }
+
+  // Before the fix this was exactly one sync per write.
+  INFO("fdatasyncs: " << syncs << " for " << kThreads * kPerThread << " writes");
+  REQUIRE(syncs > 0);
+  REQUIRE(syncs < static_cast<uint64_t>(kThreads * kPerThread));
+
+  // Apply order must equal log order: the live map equals a replay of the log.
+  kv::storage::ShardedMap replayed(4);
+  const auto r = kv::wal::replay(
+      path, [&](uint8_t op, std::string_view k, std::string_view v) {
+        if (op == kv::wal::kOpSet) {
+          replayed.set(std::string(k), std::string(v));
+        } else {
+          replayed.del(std::string(k));
+        }
+      });
+  REQUIRE(r.records == static_cast<uint64_t>(kThreads * kPerThread));
+  for (int i = 0; i < kKeys; ++i) {
+    const std::string key = "k" + std::to_string(i);
+    std::string live, from_log;
+    REQUIRE(store.get(key, live));
+    REQUIRE(replayed.get(key, from_log));
+    REQUIRE(live == from_log);
+  }
 }
 
 // Bug: --port accepted any unsigned value and was then truncated to uint16_t,
