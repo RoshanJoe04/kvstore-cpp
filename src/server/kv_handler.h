@@ -16,9 +16,13 @@ namespace kv {
 // by all workers; thread-safety comes from the map's per-shard locks and the
 // atomics in ServerStats.
 //
-// Durability: when a WAL writer is attached, SET/DEL are logged *before*
-// being applied to the map, and the {log, apply} pair is serialized through
-// apply_mtx_ so the map's post-recovery state always matches WAL order.
+// Durability: when a WAL writer is attached, SET/DEL are enqueued in the log
+// *before* being applied to the map, and the {enqueue, apply} pair is
+// serialized through apply_mtx_ so the map's post-recovery state always
+// matches WAL order. The wait for durability (fsync=always) happens after
+// apply_mtx_ is released so concurrent writers share one group commit; a
+// client is only acknowledged once its record is durable. (Other clients may
+// read the value during that short window, before the fsync completes.)
 class KvHandler : public net::RequestHandler {
  public:
   KvHandler(storage::ShardedMap* store, const Config* cfg, ServerStats* stats,
