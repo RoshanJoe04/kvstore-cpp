@@ -7,6 +7,10 @@
 
 namespace kv {
 
+// Upper bounds accepted on the command line.
+constexpr unsigned kMaxThreads = 1024;
+constexpr unsigned kMaxShards = 1u << 16;
+
 struct Config {
   std::string bind = "127.0.0.1";
   int port = 7379;

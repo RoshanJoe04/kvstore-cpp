@@ -16,7 +16,10 @@ uint64_t fnv1a64(std::string_view key) noexcept {
   return h;
 }
 
-ShardedMap::ShardedMap(size_t num_shards) : shards_(num_shards) {}
+// At least one shard: shard_index() takes the hash modulo shards_.size(), and
+// a zero-shard map would crash (SIGFPE) on the first access.
+ShardedMap::ShardedMap(size_t num_shards)
+    : shards_(num_shards == 0 ? 1 : num_shards) {}
 
 size_t ShardedMap::shard_index(const std::string& key) const {
   return static_cast<size_t>(fnv1a64(key) % shards_.size());

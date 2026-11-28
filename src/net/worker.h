@@ -59,7 +59,10 @@ class Worker {
 
   static constexpr int kMaxEventsPerWait = 1024;
   static constexpr size_t kReadChunk = 64 * 1024;         // per-read() buffer
-  static constexpr size_t kMaxOutBytes = 64 * 1024 * 1024;  // backpressure cap
+  // Backpressure: once this much response data is waiting to be sent, stop
+  // executing (and reading) the connection's requests until the client has
+  // drained its output. Pipelined requests are paused, never dropped.
+  static constexpr size_t kOutHighWater = 4 * 1024 * 1024;
   // Run buffered requests once this much unparsed input has accumulated
   // during one read burst (bounds per-connection input memory).
   static constexpr size_t kInHighWater = 1024 * 1024;

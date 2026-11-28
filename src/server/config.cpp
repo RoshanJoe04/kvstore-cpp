@@ -7,6 +7,8 @@
 #include <cstring>
 #include <iostream>
 
+#include "wal/wal.h"
+
 namespace kv {
 
 const char* fsync_policy_name(FsyncPolicy p) {
@@ -80,8 +82,26 @@ bool parse_args(int argc, char** argv, Config& out) {
         break;
       }
       case 'b': out.bind = optarg; break;
-      case 't': out.threads = parse_uint(optarg, "--threads"); break;
-      case 's': out.shards = parse_uint(optarg, "--shards"); break;
+      case 't': {
+        // Unbounded values overflowed later math (threads * 2 -> 0 shards,
+        // static_cast<int>(threads) < 0) and crashed the server.
+        out.threads = parse_uint(optarg, "--threads");
+        if (out.threads > kMaxThreads) {
+          std::cerr << "kvserver: --threads must be 0.." << kMaxThreads
+                    << ", got " << out.threads << "\n";
+          return false;
+        }
+        break;
+      }
+      case 's': {
+        out.shards = parse_uint(optarg, "--shards");
+        if (out.shards > kMaxShards) {
+          std::cerr << "kvserver: --shards must be 0.." << kMaxShards
+                    << ", got " << out.shards << "\n";
+          return false;
+        }
+        break;
+      }
       case 'w': out.wal_path = optarg; break;
       case 'W': out.wal_enabled = false; break;
       case 'f': {
@@ -101,6 +121,14 @@ bool parse_args(int argc, char** argv, Config& out) {
       case 'h': print_usage(argv[0]); std::exit(0);
       default: return false;
     }
+  }
+  // Every accepted SET must fit in one WAL record: recovery treats a larger
+  // payload as corruption and truncates it (and everything after it) away.
+  if (out.wal_enabled &&
+      uint64_t{9} + out.max_key_len + out.max_value_len > wal::kMaxPayloadLen) {
+    std::cerr << "kvserver: --max-key-len + --max-value-len must be at most "
+              << (wal::kMaxPayloadLen - 9) << " bytes with the WAL enabled\n";
+    return false;
   }
   return true;
 }
