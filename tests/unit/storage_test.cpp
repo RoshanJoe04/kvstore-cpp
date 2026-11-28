@@ -91,3 +91,12 @@ TEST_CASE("size and shard_sizes are consistent after churn", "[storage]") {
   auto sizes = m.shard_sizes();
   REQUIRE(std::accumulate(sizes.begin(), sizes.end(), size_t(0)) == 500);
 }
+
+TEST_CASE("a zero shard count still yields a usable map", "[storage]") {
+  kv::storage::ShardedMap m(0);
+  REQUIRE(m.shard_count() == 1);
+  m.set("k", "v");
+  std::string out;
+  REQUIRE(m.get("k", out));
+  REQUIRE(out == "v");
+}

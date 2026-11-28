@@ -253,3 +253,31 @@ TEST_CASE("randomized fragmentation never yields invalid frames", "[protocol]") 
     REQUIRE_FALSE(parser.error());
   }
 }
+
+TEST_CASE("request offsets stay absolute across discard_consumed", "[protocol]") {
+  std::vector<char> a, b;
+  encode_request(a, Opcode::Set, 0, "k1", "v1");
+  encode_request(b, Opcode::Get, 0, "k2", "");
+
+  FrameParser parser(1024, 1024);
+  parser.append(a.data(), a.size());
+  auto r1 = parser.next();
+  REQUIRE(r1.has_value());
+  REQUIRE(r1->offset == 0);
+  parser.discard_consumed();
+
+  parser.append(b.data(), b.size());
+  auto r2 = parser.next();
+  REQUIRE(r2.has_value());
+  REQUIRE(r2->offset == a.size());
+}
+
+TEST_CASE("response decoder rejects unknown status bytes", "[protocol]") {
+  std::vector<char> buf;
+  encode_response(buf, Status::Ok, "x");
+  buf[1] = static_cast<char>(7);
+  size_t consumed = 0;
+  const Response r = decode_response(buf.data(), buf.size(), consumed);
+  REQUIRE_FALSE(r.valid);
+  REQUIRE_FALSE(r.incomplete);
+}

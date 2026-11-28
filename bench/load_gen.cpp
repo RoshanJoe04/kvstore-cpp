@@ -183,7 +183,12 @@ class BenchConn {
     kv::protocol::encode_request(req_,
                                  is_get ? kv::protocol::Opcode::Get
                                         : kv::protocol::Opcode::Set,
-                                 0, k, value_);
+                                 // GET carries no value: sending one inflated
+                                 // every kv GET by value_size bytes and
+                                 // skewed the comparison against Redis.
+                                 0, k,
+                                 is_get ? std::string_view{}
+                                        : std::string_view(value_));
     const auto t0 = std::chrono::steady_clock::now();
     if (!send_all(req_.data(), req_.size())) {
       return false;

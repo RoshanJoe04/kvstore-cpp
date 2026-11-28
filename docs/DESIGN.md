@@ -57,12 +57,17 @@ coordination happens only in the storage layer's shard locks and the WAL's
 queue.
 
 **Backpressure:** if a client stops reading while the server keeps producing
-responses (e.g., huge pipelined SETs), the outbound buffer grows; past 64 MiB
-the connection is dropped rather than allowing unbounded memory growth.
+responses (e.g., many pipelined GETs of large values), the worker stops
+executing that connection's requests once 4 MiB of output is pending and
+stops reading its socket, so TCP flow control pushes back on the client.
+When the output drains, the held requests run and reading resumes. Pending
+output per connection stays bounded at about 4 MiB plus one response, and
+pipelining clients are never disconnected for it.
 
 **Read path sizing:** 64 KiB stack buffer per drain, read-to-EAGAIN. Short
-reads continue looping (ET semantics require it); EOF closes; EAGAIN breaks
-to processing.
+reads continue looping (ET semantics require it); EOF runs the buffered
+requests and closes once their replies are flushed; EAGAIN breaks to
+processing.
 
 ## 3. Wire protocol
 

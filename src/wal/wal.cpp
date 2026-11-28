@@ -4,6 +4,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <libgen.h>
+
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -46,6 +48,23 @@ bool write_all(int fd, const char* data, size_t len) {
   return true;
 }
 
+// fsync the directory holding `path` so a newly created (or truncated) file's
+// directory entry survives a power loss; fdatasync on the file alone does not
+// guarantee that.
+bool fsync_parent_dir(const std::string& path) {
+  std::string copy = path;
+  const char* dir = ::dirname(copy.data());
+  const int dfd = ::open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (dfd < 0) {
+    return false;
+  }
+  // EINVAL: the filesystem does not support syncing directories; nothing
+  // more can be done there, so do not refuse to start.
+  const bool ok = ::fsync(dfd) == 0 || errno == EINVAL;
+  ::close(dfd);
+  return ok;
+}
+
 }  // namespace
 
 void encode_record(std::string& out, uint8_t op, std::string_view key,
@@ -69,7 +88,11 @@ ReplayResult replay(const std::string& path, const ReplayFn& cb) {
   ReplayResult res;
   const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
   if (fd < 0) {
-    return res;  // no file yet: nothing to replay
+    // Only a missing file means "nothing to replay". Any other failure
+    // (EACCES, EMFILE, ...) must be reported: treating it as an empty log
+    // would make Writer::open truncate every acknowledged record away.
+    res.io_error = (errno != ENOENT);
+    return res;
   }
 
   constexpr size_t kBufCap = 64 * 1024;
@@ -102,7 +125,11 @@ ReplayResult replay(const std::string& path, const ReplayFn& cb) {
     do {
       n = ::read(fd, buf.data() + end, buf.size() - end);
     } while (n < 0 && errno == EINTR);
-    if (n <= 0) {
+    if (n < 0) {
+      res.io_error = true;  // EIO etc.: not a torn tail, do not truncate
+      return false;
+    }
+    if (n == 0) {
       return false;
     }
     end += static_cast<size_t>(n);
@@ -183,23 +210,47 @@ Writer::Writer(std::string path, FsyncPolicy policy, unsigned interval_ms)
 Writer::~Writer() { close(); }
 
 bool Writer::open(const ReplayFn& on_replay, std::string* err) {
+  auto set_err = [&](const char* what) {
+    if (err != nullptr) {
+      *err = std::string(what) + ": " + std::strerror(errno);
+    }
+  };
   fd_ = ::open(path_.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
   if (fd_ < 0) {
-    if (err != nullptr) {
-      *err = std::string("open(w): ") + std::strerror(errno);
-    }
+    set_err("open(w)");
+    return false;
+  }
+  // The file may have just been created: make its directory entry durable
+  // before any record written to it is acknowledged.
+  if (!fsync_parent_dir(path_)) {
+    set_err("fsync(wal dir)");
+    ::close(fd_);
+    fd_ = -1;
     return false;
   }
 
   // Single-pass recovery: find where valid records end, drop any garbage.
   const ReplayResult r = replay(path_, on_replay);
+  if (r.io_error) {
+    // Refuse to start rather than truncate a log we could not fully read.
+    set_err("read(wal)");
+    ::close(fd_);
+    fd_ = -1;
+    return false;
+  }
   struct stat st{};
-  if (::fstat(fd_, &st) == 0 &&
-      static_cast<uint64_t>(st.st_size) > r.valid_end) {
-    if (::ftruncate(fd_, static_cast<off_t>(r.valid_end)) != 0) {
-      if (err != nullptr) {
-        *err = std::string("ftruncate: ") + std::strerror(errno);
-      }
+  if (::fstat(fd_, &st) != 0) {
+    // Without the size we cannot tell whether a damaged tail must be cut;
+    // appending after garbage would make every new record unreachable.
+    set_err("fstat");
+    ::close(fd_);
+    fd_ = -1;
+    return false;
+  }
+  if (static_cast<uint64_t>(st.st_size) > r.valid_end) {
+    if (::ftruncate(fd_, static_cast<off_t>(r.valid_end)) != 0 ||
+        ::fsync(fd_) != 0) {
+      set_err("ftruncate");
       ::close(fd_);
       fd_ = -1;
       return false;
@@ -249,6 +300,14 @@ std::string Writer::error() const {
 uint64_t Writer::append(uint8_t op, std::string_view key,
                         std::string_view value) {
   if (broken_.load(std::memory_order_acquire)) {
+    return 0;
+  }
+
+  // Replay rejects payloads above kMaxPayloadLen as corruption (and the u32
+  // length field would wrap above 4 GiB), so a record that large would be
+  // acknowledged now and then truncated away -- with everything after it --
+  // on the next restart. Refuse it up front instead.
+  if (uint64_t{9} + key.size() + value.size() > kMaxPayloadLen) {
     return 0;
   }
 
@@ -321,10 +380,13 @@ void Writer::flusher_loop() {
   };
 
   while (true) {
-    if (policy_ == FsyncPolicy::Interval) {
-      cv_data_.wait_for(lock, std::chrono::milliseconds(interval_ms_), [this] {
-        return stop_ || !queue_.empty();
-      });
+    if (policy_ == FsyncPolicy::Interval && unsynced_writes) {
+      // Deadline is relative to the LAST sync, so unsynced data never waits
+      // longer than interval_ms_. When nothing is pending, sleep until data
+      // arrives instead of waking on a timer (interval 0 used to spin).
+      cv_data_.wait_until(
+          lock, last_sync + std::chrono::milliseconds(interval_ms_),
+          [this] { return stop_ || !queue_.empty(); });
     } else {
       cv_data_.wait(lock, [this] { return stop_ || !queue_.empty(); });
     }
@@ -360,6 +422,16 @@ void Writer::flusher_loop() {
       max_seq = s.seq;
     }
     queue_.clear();
+
+    if (broken_.load(std::memory_order_acquire)) {
+      // A previous write/sync failed and may have left a torn record in the
+      // file. Anything written after it would be unreachable by replay, so
+      // stop doing I/O: drop the batch and release its waiters (append()
+      // already refuses new records, this covers ones queued before).
+      flushed_seq_.store(max_seq, std::memory_order_release);
+      cv_ack_.notify_all();
+      continue;
+    }
 
     lock.unlock();
     if (!write_all(fd_, batch.data(), batch.size())) {

@@ -145,6 +145,12 @@ void Worker::service_event(Connection* c, uint32_t ev) {
 }
 
 void Worker::do_read(Connection* c) {
+  if (c->read_paused) {
+    // Over the output high-water mark: leave new input in the socket buffer
+    // (TCP flow control pushes back on the client). do_flush resumes reading
+    // once the backlog has drained.
+    return;
+  }
   char buf[kReadChunk];
   while (true) {
     const ssize_t n = ::read(c->fd, buf, sizeof(buf));
@@ -159,7 +165,7 @@ void Worker::do_read(Connection* c) {
       // remains buffered is then at most one partial frame plus one chunk.
       if (c->parser.buffered() >= kInHighWater) {
         process_requests(c);
-        if (c->closed) {
+        if (c->closed || c->read_paused) {
           return;
         }
       }
@@ -167,14 +173,14 @@ void Worker::do_read(Connection* c) {
     }
     if (n == 0) {
       // Orderly EOF. The peer may have half-closed its write side after
-      // pipelining requests, so finish every fully-buffered request and
-      // best-effort flush the pending output before closing — dropping
-      // acknowledged-protocol work here would lose client data.
+      // pipelining requests, so finish every fully-buffered request and close
+      // only once all of their output has been sent: service_event (or the
+      // EPOLLOUT path, if the socket buffer fills) closes after the flush.
+      // Closing right after one best-effort send truncated large replies.
       process_requests(c);
-      if (!c->closed && !c->out.empty()) {
-        do_flush(c);
+      if (!c->closed && !c->read_paused) {
+        c->want_close = true;
       }
-      close_connection(c);
       return;
     }
     if (errno == EINTR) {
@@ -193,17 +199,33 @@ void Worker::process_requests(Connection* c) {
   if (c->want_close) {
     return;  // QUIT already handled: nothing after it may execute
   }
-  while (auto req = c->parser.next()) {
+  // Drop the already-sent prefix before appending more, so a client that
+  // always keeps some output outstanding cannot grow `out` without bound.
+  if (c->out_sent > 0 && c->out_sent >= c->out.size() / 2) {
+    c->out.erase(c->out.begin(),
+                 c->out.begin() + static_cast<std::ptrdiff_t>(c->out_sent));
+    c->out_sent = 0;
+  }
+  c->read_paused = false;
+  while (true) {
+    if (c->out.size() - c->out_sent >= kOutHighWater) {
+      // Enough output is queued: hold the remaining pipelined requests in
+      // the parser until the client reads. Previously this closed the
+      // connection, so a pipelining client asking for a few large values
+      // was disconnected and received nothing.
+      c->read_paused = true;
+      break;
+    }
+    auto req = c->parser.next();
+    if (!req) {
+      break;
+    }
     bool quit = false;
     handler_->handle(*req, &c->out, &quit);
     if (quit) {
       // QUIT ends the session: requests pipelined behind it must not run.
       c->want_close = true;
       c->parser.reset();
-      return;
-    }
-    if (c->out.size() - c->out_sent > kMaxOutBytes) {
-      close_connection(c);  // client is not reading; drop it
       return;
     }
   }
@@ -215,31 +237,48 @@ void Worker::process_requests(Connection* c) {
 }
 
 void Worker::do_flush(Connection* c) {
-  while (c->out_sent < c->out.size()) {
-    const ssize_t n =
-        ::send(c->fd, c->out.data() + c->out_sent, c->out.size() - c->out_sent,
-               MSG_NOSIGNAL);
-    if (n > 0) {
-      c->out_sent += static_cast<size_t>(n);
-      continue;
-    }
-    if (n < 0 && errno == EINTR) {
-      continue;
-    }
-    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-      if (!c->await_writable) {
-        loop_.mod(c->fd, EPOLLIN | EPOLLET | EPOLLOUT, c);
-        c->await_writable = true;
+  while (true) {
+    while (c->out_sent < c->out.size()) {
+      const ssize_t n = ::send(c->fd, c->out.data() + c->out_sent,
+                               c->out.size() - c->out_sent, MSG_NOSIGNAL);
+      if (n > 0) {
+        c->out_sent += static_cast<size_t>(n);
+        continue;
       }
+      if (n < 0 && errno == EINTR) {
+        continue;
+      }
+      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        if (!c->await_writable) {
+          loop_.mod(c->fd, EPOLLIN | EPOLLET | EPOLLOUT, c);
+          c->await_writable = true;
+        }
+        return;
+      }
+      close_connection(c);
       return;
     }
-    close_connection(c);
-    return;
-  }
 
-  // Fully flushed.
-  c->out.clear();
-  c->out_sent = 0;
+    // Fully flushed.
+    c->out.clear();
+    c->out_sent = 0;
+    if (!c->read_paused) {
+      break;
+    }
+    // Requests were held back for backpressure. Edge-triggered epoll will
+    // not report input that already arrived, so resume explicitly: run what
+    // is buffered, then read whatever is waiting in the socket.
+    process_requests(c);
+    if (c->closed) {
+      return;
+    }
+    if (!c->read_paused) {
+      do_read(c);
+      if (c->closed) {
+        return;
+      }
+    }
+  }
   if (c->await_writable) {
     loop_.mod(c->fd, EPOLLIN | EPOLLET, c);
     c->await_writable = false;
