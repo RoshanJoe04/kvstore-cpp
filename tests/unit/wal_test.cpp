@@ -152,6 +152,47 @@ TEST_CASE("records larger than the replay buffer survive recovery", "[wal]") {
   REQUIRE(again.records == 3);
 }
 
+TEST_CASE("record whose key/value lengths overflow 32 bits is rejected",
+          "[wal]") {
+  // Regression: `9 + klen + vlen != plen` was evaluated in uint32_t, so
+  // klen=0xFFFFFFF0, vlen=0x20 wrapped to 25 and matched plen=25; replay then
+  // handed the callback a ~4 GiB key view (out-of-bounds read).
+  const auto path = tmp_path("overflow");
+  FileCleanup fc(path);
+
+  auto put_u32le = [](std::string& out, uint32_t v) {
+    for (int i = 0; i < 4; ++i) {
+      out.push_back(static_cast<char>((v >> (8 * i)) & 0xFFu));
+    }
+  };
+  std::string payload;
+  payload.push_back(static_cast<char>(kv::wal::kOpSet));
+  put_u32le(payload, 0xFFFFFFF0u);  // klen
+  put_u32le(payload, 0x20u);        // vlen
+  payload.append(16, 'x');          // 9 + 16 = 25 bytes total
+  REQUIRE(payload.size() == 25);
+
+  std::string file;
+  put_u32le(file, kv::wal::kRecordMagic);
+  put_u32le(file, static_cast<uint32_t>(payload.size()));
+  put_u32le(file, kv::wal::crc32(payload.data(), payload.size()));
+  file += payload;
+  {
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    REQUIRE(fd >= 0);
+    REQUIRE(::write(fd, file.data(), file.size()) ==
+            static_cast<ssize_t>(file.size()));
+    ::close(fd);
+  }
+
+  bool called = false;
+  const auto res = replay(path, [&](uint8_t, std::string_view,
+                                    std::string_view) { called = true; });
+  REQUIRE_FALSE(called);
+  REQUIRE(res.records == 0);
+  REQUIRE(res.valid_end == 0);
+}
+
 TEST_CASE("truncated tails are ignored at every byte boundary", "[wal]") {
   // Build a small log manually, then verify that truncation at EVERY byte
   // position recovers exactly the fully-contained prefix of records.
