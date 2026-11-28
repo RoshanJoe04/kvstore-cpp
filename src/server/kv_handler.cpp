@@ -28,7 +28,12 @@ void KvHandler::handle(const protocol::Request& req, std::vector<char>* out,
       std::string value(req.value);
       if (wal_ != nullptr) {
         std::lock_guard<std::mutex> lock(apply_mtx_);
-        wal_->log_set(key, value);
+        if (!wal_->log_set(key, value)) {
+          // Never acknowledge (or apply) a write the log could not persist:
+          // the client would believe it is durable when it is not.
+          protocol::encode_response(*out, Status::Error, "WAL write failed");
+          break;
+        }
         store_->set(key, std::move(value));
       } else {
         store_->set(key, std::move(value));
@@ -42,7 +47,10 @@ void KvHandler::handle(const protocol::Request& req, std::vector<char>* out,
       bool removed = false;
       if (wal_ != nullptr) {
         std::lock_guard<std::mutex> lock(apply_mtx_);
-        wal_->log_del(key);
+        if (!wal_->log_del(key)) {
+          protocol::encode_response(*out, Status::Error, "WAL write failed");
+          break;
+        }
         removed = store_->del(key);
       } else {
         removed = store_->del(key);
@@ -91,7 +99,7 @@ void KvHandler::do_stats(std::vector<char>* out) {
       "wal_flushed_seq %llu\n",
       kv::kv_version_string(),
       static_cast<unsigned long long>(stats_->uptime_seconds()),
-      cfg_->threads == 0 ? 0u : cfg_->threads,
+      cfg_->threads,
       store_->shard_count(),
       store_->size(),
       static_cast<unsigned long long>(stats_->gets.load()),

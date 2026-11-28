@@ -41,12 +41,10 @@ int EventLoop::wait(std::vector<epoll_event>* out, int timeout_ms) {
   // NOTE: the buffer must stay pre-sized (capacity == size == maxevents);
   // clearing it would make maxevents 0 and epoll_wait would fail with EINVAL.
   // Entries beyond the returned count are simply never read by the caller.
-  const int n =
-      ::epoll_wait(ep_fd_, out->data(), static_cast<int>(out->size()), timeout_ms);
-  if (n > 0) {
-    out->resize(static_cast<size_t>(n));
-  }
-  return n;
+  // Do NOT resize the vector to `n`: that would permanently shrink maxevents
+  // for every later call (a 1-event batch would cap all future waits at 1).
+  return ::epoll_wait(ep_fd_, out->data(), static_cast<int>(out->size()),
+                      timeout_ms);
 }
 
 }  // namespace kv::net

@@ -111,6 +111,47 @@ TEST_CASE("record roundtrip through file", "[wal]") {
   REQUIRE(st.kv.at(bin_key) == bin_val);
 }
 
+TEST_CASE("records larger than the replay buffer survive recovery", "[wal]") {
+  // Regression: replay() used a fixed 64 KiB buffer and stopped at the first
+  // record that did not fit, so Writer::open() truncated a valid multi-MiB
+  // value (and every record after it) on restart.
+  const auto path = tmp_path("large");
+  FileCleanup fc(path);
+
+  std::string big(3u << 20, '\0');  // 3 MiB, well past the initial buffer
+  for (size_t i = 0; i < big.size(); ++i) {
+    big[i] = static_cast<char>((i * 31u) & 0xFF);
+  }
+
+  {
+    Writer w(path, kv::FsyncPolicy::Always, 10);
+    std::string err;
+    REQUIRE(w.open(nullptr, &err));
+    REQUIRE(w.log_set("small-before", "a"));
+    REQUIRE(w.log_set("big", big));
+    REQUIRE(w.log_set("small-after", "b"));
+    w.close();
+  }
+
+  // Re-open exactly like the server does: replay, then truncate any tail.
+  ReplayState st;
+  {
+    Writer w(path, kv::FsyncPolicy::Always, 10);
+    std::string err;
+    REQUIRE(w.open([&](uint8_t op, std::string_view k,
+                       std::string_view v) { st.apply(op, k, v); },
+                   &err));
+    w.close();
+  }
+  REQUIRE(st.records == 3);
+  REQUIRE(st.kv.at("big") == big);
+  REQUIRE(st.kv.at("small-after") == "b");
+
+  // And the file must not have been truncated by the re-open.
+  const ReplayState again = full_replay(path);
+  REQUIRE(again.records == 3);
+}
+
 TEST_CASE("truncated tails are ignored at every byte boundary", "[wal]") {
   // Build a small log manually, then verify that truncation at EVERY byte
   // position recovers exactly the fully-contained prefix of records.
