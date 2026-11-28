@@ -336,6 +336,27 @@ TEST_CASE("QUIT closes the connection after the response", "[net]") {
   REQUIRE(c.wait_for_close());
 }
 
+TEST_CASE("requests pipelined after QUIT are not executed", "[net]") {
+  TestServer ts(1);
+  REQUIRE(ts.ok);
+  RawClient c(ts.port());
+  REQUIRE(c.fd >= 0);
+
+  // One write: QUIT immediately followed by a SET.
+  std::vector<char> req;
+  encode_request(req, Opcode::Quit, 0, "", "");
+  encode_request(req, Opcode::Set, 0, "after-quit", "should-not-exist");
+  REQUIRE(c.send(req));
+
+  auto r = c.recv_response();
+  REQUIRE(r.valid);
+  REQUIRE(r.status == Status::Ok);
+  REQUIRE(c.wait_for_close());
+
+  std::string v;
+  REQUIRE_FALSE(ts.store.get("after-quit", v));
+}
+
 TEST_CASE("garbage magic byte gets the connection closed", "[net]") {
   TestServer ts(1);
   REQUIRE(ts.ok);

@@ -148,8 +148,10 @@ ReplayResult replay(const std::string& path, const ReplayFn& cb) {
     const uint8_t op = static_cast<uint8_t>(p[kHeaderSize]);
     const uint32_t klen = get_u32le(p + kHeaderSize + 1);
     const uint32_t vlen = get_u32le(p + kHeaderSize + 5);
+    // 64-bit sum: in 32 bits, huge klen/vlen can wrap around to equal plen
+    // and the views below would point far outside the record.
     if ((op != kOpSet && op != kOpDel) ||
-        9 + klen + vlen != plen) {
+        uint64_t{9} + klen + vlen != plen) {
       break;  // inconsistent payload
     }
 
@@ -227,18 +229,27 @@ void Writer::close() {
   }
 }
 
-void Writer::fail_locked(const char* msg) {
+void Writer::fail(const char* msg) {
+  // Takes mtx_: error_ is read by error() on other threads, and Always-policy
+  // waiters test broken_ under mtx_ (see the lost-wakeup note in
+  // flusher_loop). Callers must not hold mtx_.
+  std::lock_guard<std::mutex> lock(mtx_);
   if (broken_.load(std::memory_order_relaxed)) {
     return;
   }
-  broken_.store(true, std::memory_order_release);
   error_ = msg;
+  broken_.store(true, std::memory_order_release);
 }
 
-bool Writer::log_record(uint8_t op, std::string_view key,
+std::string Writer::error() const {
+  std::lock_guard<std::mutex> lock(mtx_);
+  return error_;
+}
+
+uint64_t Writer::append(uint8_t op, std::string_view key,
                         std::string_view value) {
   if (broken_.load(std::memory_order_acquire)) {
-    return false;
+    return 0;
   }
 
   Staged s;
@@ -248,33 +259,47 @@ bool Writer::log_record(uint8_t op, std::string_view key,
   {
     std::lock_guard<std::mutex> lock(mtx_);
     if (stop_) {
-      return false;  // closing: record dropped
+      return 0;  // closing: record dropped
     }
     my_seq = ++next_seq_;
     s.seq = my_seq;
     queue_.push_back(std::move(s));
   }
   cv_data_.notify_one();
+  return my_seq;
+}
 
+bool Writer::wait_durable(uint64_t seq) {
+  if (seq == 0) {
+    return false;  // append() refused the record
+  }
   if (policy_ != FsyncPolicy::Always) {
-    return true;
+    return !broken_.load(std::memory_order_acquire);
   }
   // Group-commit wait: released when this record's batch has been fsynced.
   std::unique_lock<std::mutex> lock(mtx_);
   cv_ack_.wait(lock, [&] {
-    return flushed_seq_.load(std::memory_order_acquire) >= my_seq ||
+    return flushed_seq_.load(std::memory_order_acquire) >= seq ||
            broken_.load(std::memory_order_acquire);
   });
   // A failed fdatasync still publishes flushed_seq_, so check broken_ too.
   return !broken_.load(std::memory_order_acquire);
 }
 
+uint64_t Writer::append_set(std::string_view key, std::string_view value) {
+  return append(kOpSet, key, value);
+}
+
+uint64_t Writer::append_del(std::string_view key) {
+  return append(kOpDel, key, {});
+}
+
 bool Writer::log_set(std::string_view key, std::string_view value) {
-  return log_record(kOpSet, key, value);
+  return wait_durable(append_set(key, value));
 }
 
 bool Writer::log_del(std::string_view key) {
-  return log_record(kOpDel, key, {});
+  return wait_durable(append_del(key));
 }
 
 void Writer::flusher_loop() {
@@ -288,7 +313,7 @@ void Writer::flusher_loop() {
   auto sync_unlocked = [&]() -> bool {
     const bool ok = ::fdatasync(fd_) == 0;
     if (!ok) {
-      fail_locked("fdatasync failed");
+      fail("fdatasync failed");
     }
     unsynced_writes = false;
     last_sync = Clock::now();
@@ -338,9 +363,9 @@ void Writer::flusher_loop() {
 
     lock.unlock();
     if (!write_all(fd_, batch.data(), batch.size())) {
-      fail_locked("WAL write failed");
-      cv_ack_.notify_all();  // release Always-policy waiters
+      fail("WAL write failed");  // sets broken_ under mtx_
       lock.lock();
+      cv_ack_.notify_all();  // release Always-policy waiters
       continue;
     }
     unsynced_writes = true;
@@ -357,10 +382,14 @@ void Writer::flusher_loop() {
     }
 
     // Publish AFTER the durability barrier so an Always waiter's return
-    // genuinely means "on disk".
+    // genuinely means "on disk". The store must happen under mtx_: a waiter
+    // evaluates its predicate while holding mtx_, so publishing (and
+    // notifying) without it can land between that check and the waiter
+    // blocking -- a lost wakeup that leaves the writer stuck until some
+    // unrelated later batch, or forever if none comes.
+    lock.lock();
     flushed_seq_.store(max_seq, std::memory_order_release);
     cv_ack_.notify_all();
-    lock.lock();
   }
 }
 

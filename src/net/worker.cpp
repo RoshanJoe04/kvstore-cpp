@@ -149,12 +149,19 @@ void Worker::do_read(Connection* c) {
   while (true) {
     const ssize_t n = ::read(c->fd, buf, sizeof(buf));
     if (n > 0) {
+      if (c->want_close) {
+        continue;  // after QUIT: drain and discard anything else the peer sends
+      }
       c->parser.append(buf, static_cast<size_t>(n));
-      if (static_cast<size_t>(n) < sizeof(buf)) {
-        // Short read: with level-triggered semantics we could stop, but under
-        // edge-triggered delivery we must read to EAGAIN. A short read from a
-        // socket usually means the buffer drained, so keep trying once more.
-        continue;
+      // Edge-triggered delivery means we must keep reading to EAGAIN, so a
+      // fast sender could otherwise grow the parser buffer without bound.
+      // Execute complete frames as soon as enough input has piled up; what
+      // remains buffered is then at most one partial frame plus one chunk.
+      if (c->parser.buffered() >= kInHighWater) {
+        process_requests(c);
+        if (c->closed) {
+          return;
+        }
       }
       continue;
     }
@@ -183,11 +190,17 @@ void Worker::do_read(Connection* c) {
 }
 
 void Worker::process_requests(Connection* c) {
+  if (c->want_close) {
+    return;  // QUIT already handled: nothing after it may execute
+  }
   while (auto req = c->parser.next()) {
     bool quit = false;
     handler_->handle(*req, &c->out, &quit);
     if (quit) {
+      // QUIT ends the session: requests pipelined behind it must not run.
       c->want_close = true;
+      c->parser.reset();
+      return;
     }
     if (c->out.size() - c->out_sent > kMaxOutBytes) {
       close_connection(c);  // client is not reading; drop it

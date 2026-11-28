@@ -81,6 +81,15 @@ class Writer {
   bool log_set(std::string_view key, std::string_view value);
   bool log_del(std::string_view key);
 
+  // Two-phase form of log_set/log_del for callers that must order records
+  // under their own lock but should not hold that lock across an fsync:
+  // append_* enqueues the record and returns its sequence number (0 when it
+  // was refused), wait_durable(seq) then blocks per the fsync policy and
+  // returns false if the record is not known to be safely written.
+  uint64_t append_set(std::string_view key, std::string_view value);
+  uint64_t append_del(std::string_view key);
+  bool wait_durable(uint64_t seq);
+
   // Sequence number known to be written to the file. Under Always it is also
   // fsynced; under Interval the fsync may still be pending (<= interval_ms).
   uint64_t flushed_seq() const noexcept {
@@ -90,7 +99,7 @@ class Writer {
   // True if the writer hit an unrecoverable file error (e.g. ENOSPC); all
   // further log_* calls are silent no-ops.
   bool broken() const noexcept { return broken_.load(std::memory_order_acquire); }
-  const std::string& error() const noexcept { return error_; }
+  std::string error() const;  // copy: written by the flusher thread
 
  private:
   struct Staged {
@@ -98,9 +107,9 @@ class Writer {
     uint64_t seq;
   };
 
-  bool log_record(uint8_t op, std::string_view key, std::string_view value);
+  uint64_t append(uint8_t op, std::string_view key, std::string_view value);
   void flusher_loop();
-  void fail_locked(const char* msg);
+  void fail(const char* msg);  // takes mtx_
 
   const std::string path_;
   const FsyncPolicy policy_;
@@ -109,7 +118,7 @@ class Writer {
   int fd_ = -1;
   std::thread thread_;
 
-  std::mutex mtx_;
+  mutable std::mutex mtx_;
   std::condition_variable cv_data_;   // wakes flusher
   std::condition_variable cv_ack_;    // wakes Always-policy waiters
   std::vector<Staged> queue_;
@@ -118,7 +127,7 @@ class Writer {
 
   std::atomic<uint64_t> flushed_seq_{0};
   std::atomic<bool> broken_{false};
-  std::string error_;
+  std::string error_;  // guarded by mtx_
 };
 
 }  // namespace kv::wal
