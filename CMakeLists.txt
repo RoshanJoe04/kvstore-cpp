@@ -17,6 +17,13 @@ option(KV_BUILD_BENCH "Build the benchmark load generator" ON)
 
 add_compile_options(-Wall -Wextra -Wpedantic -Werror)
 
+# GCC 12+ reports a known false-positive -Wmaybe-uninitialized inside
+# libstdc++'s <regex>/<functional> headers (pulled in by the tests); with
+# -Werror that breaks the build on GCC 15. Keep it as a warning.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  add_compile_options(-Wno-error=maybe-uninitialized)
+endif()
+
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   add_compile_options(-fno-omit-frame-pointer)
 endif()

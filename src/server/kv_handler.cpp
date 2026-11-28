@@ -27,14 +27,23 @@ void KvHandler::handle(const protocol::Request& req, std::vector<char>* out,
       std::string key(req.key);
       std::string value(req.value);
       if (wal_ != nullptr) {
-        std::lock_guard<std::mutex> lock(apply_mtx_);
-        if (!wal_->log_set(key, value)) {
-          // Never acknowledge (or apply) a write the log could not persist:
-          // the client would believe it is durable when it is not.
+        uint64_t seq = 0;
+        {
+          // Enqueue + apply under the lock so WAL order == apply order, but
+          // wait for durability OUTSIDE it: holding apply_mtx_ across the
+          // fsync serialized every writer and defeated group commit.
+          std::lock_guard<std::mutex> lock(apply_mtx_);
+          seq = wal_->append_set(key, value);
+          if (seq != 0) {
+            store_->set(key, std::move(value));
+          }
+        }
+        // Never acknowledge a write the log could not persist: the client
+        // would believe it is durable when it is not.
+        if (!wal_->wait_durable(seq)) {
           protocol::encode_response(*out, Status::Error, "WAL write failed");
           break;
         }
-        store_->set(key, std::move(value));
       } else {
         store_->set(key, std::move(value));
       }
@@ -46,12 +55,18 @@ void KvHandler::handle(const protocol::Request& req, std::vector<char>* out,
       std::string key(req.key);
       bool removed = false;
       if (wal_ != nullptr) {
-        std::lock_guard<std::mutex> lock(apply_mtx_);
-        if (!wal_->log_del(key)) {
+        uint64_t seq = 0;
+        {
+          std::lock_guard<std::mutex> lock(apply_mtx_);
+          seq = wal_->append_del(key);
+          if (seq != 0) {
+            removed = store_->del(key);
+          }
+        }
+        if (!wal_->wait_durable(seq)) {
           protocol::encode_response(*out, Status::Error, "WAL write failed");
           break;
         }
-        removed = store_->del(key);
       } else {
         removed = store_->del(key);
       }

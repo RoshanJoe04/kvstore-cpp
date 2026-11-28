@@ -60,6 +60,9 @@ class Worker {
   static constexpr int kMaxEventsPerWait = 1024;
   static constexpr size_t kReadChunk = 64 * 1024;         // per-read() buffer
   static constexpr size_t kMaxOutBytes = 64 * 1024 * 1024;  // backpressure cap
+  // Run buffered requests once this much unparsed input has accumulated
+  // during one read burst (bounds per-connection input memory).
+  static constexpr size_t kInHighWater = 1024 * 1024;
   static constexpr int kPollTimeoutMs = 200;
 
   const int id_;
