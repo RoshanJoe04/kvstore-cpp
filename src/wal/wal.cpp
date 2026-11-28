@@ -90,7 +90,13 @@ ReplayResult replay(const std::string& path, const ReplayFn& cb) {
       end = keep;
     }
     if (end == buf.size()) {
-      return false;  // buffer full of unparsed bytes: record exceeds capacity
+      // Buffer full of unparsed bytes: the pending record is larger than the
+      // current capacity (e.g. a multi-MiB value). Grow instead of giving up,
+      // otherwise recovery would treat a perfectly valid large record as a
+      // torn tail and truncate it -- and everything after it -- away.
+      // Growth is bounded because callers never ask for more than
+      // kHeaderSize + kMaxPayloadLen bytes.
+      buf.resize(buf.size() * 2);
     }
     ssize_t n;
     do {
@@ -229,10 +235,10 @@ void Writer::fail_locked(const char* msg) {
   error_ = msg;
 }
 
-void Writer::log_record(uint8_t op, std::string_view key,
+bool Writer::log_record(uint8_t op, std::string_view key,
                         std::string_view value) {
   if (broken_.load(std::memory_order_acquire)) {
-    return;
+    return false;
   }
 
   Staged s;
@@ -242,7 +248,7 @@ void Writer::log_record(uint8_t op, std::string_view key,
   {
     std::lock_guard<std::mutex> lock(mtx_);
     if (stop_) {
-      return;  // closing: drop silently
+      return false;  // closing: record dropped
     }
     my_seq = ++next_seq_;
     s.seq = my_seq;
@@ -251,7 +257,7 @@ void Writer::log_record(uint8_t op, std::string_view key,
   cv_data_.notify_one();
 
   if (policy_ != FsyncPolicy::Always) {
-    return;
+    return true;
   }
   // Group-commit wait: released when this record's batch has been fsynced.
   std::unique_lock<std::mutex> lock(mtx_);
@@ -259,13 +265,17 @@ void Writer::log_record(uint8_t op, std::string_view key,
     return flushed_seq_.load(std::memory_order_acquire) >= my_seq ||
            broken_.load(std::memory_order_acquire);
   });
+  // A failed fdatasync still publishes flushed_seq_, so check broken_ too.
+  return !broken_.load(std::memory_order_acquire);
 }
 
-void Writer::log_set(std::string_view key, std::string_view value) {
-  log_record(kOpSet, key, value);
+bool Writer::log_set(std::string_view key, std::string_view value) {
+  return log_record(kOpSet, key, value);
 }
 
-void Writer::log_del(std::string_view key) { log_record(kOpDel, key, {}); }
+bool Writer::log_del(std::string_view key) {
+  return log_record(kOpDel, key, {});
+}
 
 void Writer::flusher_loop() {
   std::unique_lock<std::mutex> lock(mtx_);

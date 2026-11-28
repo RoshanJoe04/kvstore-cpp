@@ -105,11 +105,19 @@ void Worker::run() {
     reap_closed();
   }
 
+  reap_closed();
   for (auto& kv : connections_) {
     stats_->active_connections.fetch_sub(1, std::memory_order_relaxed);
     ::close(kv.first);
   }
   connections_.clear();
+
+  // fds handed over by the acceptor but never registered would otherwise leak.
+  std::lock_guard<std::mutex> lock(pending_mtx_);
+  for (int fd : pending_fds_) {
+    ::close(fd);
+  }
+  pending_fds_.clear();
 }
 
 void Worker::service_event(Connection* c, uint32_t ev) {
@@ -232,7 +240,13 @@ void Worker::close_connection(Connection* c) {
   c->closed = true;
   closed_list_.push_back(c);
   loop_.del(c->fd);
-  ::close(c->fd);
+  // Shut the socket down now (peer sees the close immediately) but keep the
+  // descriptor open until reap_closed() has removed it from connections_.
+  // Closing it here would let accept4() hand the same fd number to a new
+  // client while the stale entry is still in the map; register_pending()'s
+  // emplace() would then fail, destroying the new Connection while epoll
+  // still holds a pointer to it (use-after-free).
+  ::shutdown(c->fd, SHUT_RDWR);
   stats_->active_connections.fetch_sub(1, std::memory_order_relaxed);
 }
 
@@ -241,7 +255,9 @@ void Worker::reap_closed() {
     return;
   }
   for (Connection* c : closed_list_) {
-    connections_.erase(c->fd);
+    const int fd = c->fd;
+    connections_.erase(fd);  // destroys *c
+    ::close(fd);
   }
   closed_list_.clear();
 }

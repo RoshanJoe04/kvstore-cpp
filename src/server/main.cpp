@@ -1,3 +1,4 @@
+#include <pthread.h>
 #include <signal.h>
 
 #include <cstdio>
@@ -13,10 +14,6 @@
 #include "wal/wal.h"
 
 namespace {
-
-volatile sig_atomic_t g_stop = 0;
-
-void on_signal(int) { g_stop = 1; }
 
 unsigned resolve_threads(unsigned cfg_threads) {
   if (cfg_threads != 0) {
@@ -36,14 +33,23 @@ int main(int argc, char** argv) {
 
   ::signal(SIGPIPE, SIG_IGN);
 
-  struct sigaction sa{};
-  sa.sa_handler = on_signal;
-  ::sigemptyset(&sa.sa_mask);
-  ::sigaction(SIGINT, &sa, nullptr);
-  ::sigaction(SIGTERM, &sa, nullptr);
+  // Block SIGINT/SIGTERM *before* any thread is created so every thread
+  // (WAL flusher, workers, acceptor) inherits the mask; main then collects
+  // them synchronously with sigwait(). With a plain handler + pause(), the
+  // kernel may deliver the signal to some other thread, leaving main asleep in
+  // pause() forever (and a signal arriving just before pause() is lost).
+  sigset_t stop_signals;
+  ::sigemptyset(&stop_signals);
+  ::sigaddset(&stop_signals, SIGINT);
+  ::sigaddset(&stop_signals, SIGTERM);
+  ::pthread_sigmask(SIG_BLOCK, &stop_signals, nullptr);
 
   const unsigned threads = resolve_threads(cfg.threads);
   const unsigned shards = cfg.shards != 0 ? cfg.shards : threads * 2;
+  // Record the resolved values so STATS reports what is actually running
+  // (it previously printed "threads 0" whenever the default was used).
+  cfg.threads = threads;
+  cfg.shards = shards;
 
   kv::ServerStats stats;
   kv::storage::ShardedMap store(shards);
@@ -89,8 +95,8 @@ int main(int argc, char** argv) {
               static_cast<unsigned>(server.port()), threads, shards);
   std::fflush(stdout);
 
-  while (g_stop == 0) {
-    ::pause();
+  int sig = 0;
+  while (::sigwait(&stop_signals, &sig) != 0) {
   }
 
   std::printf("kvserver: shutting down\n");
