@@ -530,6 +530,8 @@ int main(int argc, char** argv) {
 
   if (a.threads < 1) a.threads = 1;
   if (a.total_ops < 1) a.total_ops = 1;
+  if (a.keyspace < 1) a.keyspace = 1;  // used as a modulus below
+  if (a.value_size < 0) a.value_size = 0;
 
   std::vector<ThreadResult> results(static_cast<size_t>(a.threads));
   Barrier bar(a.threads);

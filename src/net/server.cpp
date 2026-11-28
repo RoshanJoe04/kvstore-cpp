@@ -5,7 +5,9 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
+#include <thread>
 #include <utility>
 
 #include "net/socket_utils.h"
@@ -65,7 +67,14 @@ void Server::accept_loop() {
         if (errno == EINTR) {
           continue;
         }
-        break;  // EAGAIN or transient failure (e.g. EMFILE); poll() retries
+        if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS ||
+            errno == ENOMEM) {
+          // Resource exhaustion: the pending connection stays in the backlog,
+          // so poll() would report it readable again immediately and this
+          // thread would spin at 100% CPU. Back off briefly instead.
+          std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        break;  // EAGAIN or transient failure; poll() retries
       }
       set_nodelay(cfd);
       Worker& w = *workers_[next_worker_];

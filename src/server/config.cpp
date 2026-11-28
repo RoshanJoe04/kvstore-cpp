@@ -1,6 +1,8 @@
 #include "server/config.h"
 
 #include <getopt.h>
+#include <cerrno>
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -37,8 +39,11 @@ void print_usage(const char* prog) {
 
 static unsigned parse_uint(const char* s, const char* flag) {
   char* end = nullptr;
+  errno = 0;
   long long v = std::strtoll(s, &end, 10);
-  if (end == s || *end != '\0' || v < 0) {
+  // Reject values that would silently truncate when cast to unsigned.
+  if (end == s || *end != '\0' || v < 0 || errno == ERANGE ||
+      static_cast<unsigned long long>(v) > UINT_MAX) {
     std::cerr << "kvserver: invalid value for " << flag << ": '" << s << "'\n";
     std::exit(2);
   }
@@ -64,7 +69,16 @@ bool parse_args(int argc, char** argv, Config& out) {
   int c;
   while ((c = getopt_long(argc, argv, "h", long_opts, nullptr)) != -1) {
     switch (c) {
-      case 'p': out.port = static_cast<int>(parse_uint(optarg, "--port")); break;
+      case 'p': {
+        const unsigned port = parse_uint(optarg, "--port");
+        if (port > 65535) {  // would silently wrap when cast to uint16_t
+          std::cerr << "kvserver: --port must be 0..65535, got " << port
+                    << "\n";
+          return false;
+        }
+        out.port = static_cast<int>(port);
+        break;
+      }
       case 'b': out.bind = optarg; break;
       case 't': out.threads = parse_uint(optarg, "--threads"); break;
       case 's': out.shards = parse_uint(optarg, "--shards"); break;

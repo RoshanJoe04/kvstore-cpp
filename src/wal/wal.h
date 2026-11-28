@@ -74,10 +74,15 @@ class Writer {
   // Stop the flusher after flushing what is queued. Called by the dtor too.
   void close();
 
-  void log_set(std::string_view key, std::string_view value);
-  void log_del(std::string_view key);
+  // Return false when the record was NOT accepted: the writer is broken
+  // (e.g. ENOSPC), closing, or -- under FsyncPolicy::Always -- the batch
+  // holding this record failed to reach disk. Callers must not acknowledge
+  // the write to a client in that case.
+  bool log_set(std::string_view key, std::string_view value);
+  bool log_del(std::string_view key);
 
-  // Sequence number known to be written (and fsynced unless policy==Never).
+  // Sequence number known to be written to the file. Under Always it is also
+  // fsynced; under Interval the fsync may still be pending (<= interval_ms).
   uint64_t flushed_seq() const noexcept {
     return flushed_seq_.load(std::memory_order_acquire);
   }
@@ -93,7 +98,7 @@ class Writer {
     uint64_t seq;
   };
 
-  void log_record(uint8_t op, std::string_view key, std::string_view value);
+  bool log_record(uint8_t op, std::string_view key, std::string_view value);
   void flusher_loop();
   void fail_locked(const char* msg);
 
