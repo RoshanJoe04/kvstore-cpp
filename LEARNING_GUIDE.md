@@ -271,6 +271,12 @@ line. Instead:
 This turns 50 slow disk operations into 1. Sequence numbers (`next_seq_`,
 `flushed_seq_`) tell each waiting thread whether its record is included yet.
 
+**The catch:** batching only happens if other threads can *enqueue* while a
+sync is running. `KvHandler` therefore takes its `apply_mtx_` only to enqueue
+the record and grab a ticket, waits for the fsync with no lock held
+(`wait_durable`), then applies writes in ticket order. An earlier version held
+the mutex during the wait, which quietly made every SET pay for its own fsync.
+
 ### The three policies
 | Policy | When SET returns | Survives a process crash? | Survives a power loss? |
 |--------|------------------|---------------------------|------------------------|

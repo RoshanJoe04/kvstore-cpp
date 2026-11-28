@@ -11,6 +11,42 @@ namespace {
 constexpr const char* kWalFailedMsg = "write-ahead log unavailable";
 }  // namespace
 
+bool KvHandler::log_then_apply(uint8_t op, const std::string& key,
+                               const std::string& value,
+                               const std::function<void()>& apply) {
+  uint64_t seq = 0;
+  uint64_t ticket = 0;
+  {
+    // Short critical section: enqueue + ticket only. Because both happen
+    // under the same lock, ticket order is exactly WAL order.
+    std::lock_guard<std::mutex> lock(apply_mtx_);
+    seq = op == wal::kOpSet ? wal_->enqueue_set(key, value)
+                            : wal_->enqueue_del(key);
+    if (seq == 0) {
+      return false;  // not logged: take no ticket, apply nothing
+    }
+    ticket = next_ticket_++;
+  }
+
+  // Durability wait with no handler lock held, so writers on other workers
+  // can enqueue meanwhile and share the next fdatasync (group commit).
+  const bool durable = wal_->wait_durable(seq);
+
+  // Apply in ticket (= WAL) order. Every ticket holder reaches this point and
+  // advances the turnstile, even when its write failed, so nobody waits
+  // forever. A later ticket is never durable before an earlier one (the
+  // flusher publishes a prefix), so waiting for our turn cannot deadlock.
+  std::unique_lock<std::mutex> lock(turn_mtx_);
+  turn_cv_.wait(lock, [&] { return now_serving_ == ticket; });
+  if (durable) {
+    apply();
+  }
+  ++now_serving_;
+  lock.unlock();
+  turn_cv_.notify_all();
+  return durable;
+}
+
 void KvHandler::handle(const protocol::Request& req, std::vector<char>* out,
                        bool* quit) {
   using protocol::Opcode;
@@ -32,13 +68,12 @@ void KvHandler::handle(const protocol::Request& req, std::vector<char>* out,
       std::string key(req.key);
       std::string value(req.value);
       if (wal_ != nullptr) {
-        std::lock_guard<std::mutex> lock(apply_mtx_);
-        if (!wal_->log_set(key, value)) {
+        if (!log_then_apply(wal::kOpSet, key, value,
+                            [&] { store_->set(key, std::move(value)); })) {
           // Never acknowledge (or apply) a write that is not in the log.
           protocol::encode_response(*out, Status::Error, kWalFailedMsg);
           break;
         }
-        store_->set(key, std::move(value));
       } else {
         store_->set(key, std::move(value));
       }
@@ -50,12 +85,11 @@ void KvHandler::handle(const protocol::Request& req, std::vector<char>* out,
       std::string key(req.key);
       bool removed = false;
       if (wal_ != nullptr) {
-        std::lock_guard<std::mutex> lock(apply_mtx_);
-        if (!wal_->log_del(key)) {
+        if (!log_then_apply(wal::kOpDel, key, std::string(),
+                            [&] { removed = store_->del(key); })) {
           protocol::encode_response(*out, Status::Error, kWalFailedMsg);
           break;
         }
-        removed = store_->del(key);
       } else {
         removed = store_->del(key);
       }
