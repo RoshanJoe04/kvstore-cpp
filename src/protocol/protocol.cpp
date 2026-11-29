@@ -129,7 +129,7 @@ std::optional<Request> FrameParser::next() {
   Request req;
   req.opcode = static_cast<Opcode>(static_cast<uint8_t>(p[2]));
   req.flags = get_u32(p + 3);
-  req.offset = pos_;
+  req.offset = base_ + pos_;  // absolute, survives discard_consumed()
   req.key = std::string_view(p + kRequestHeaderSize, key_len);
   req.value = std::string_view(p + kRequestHeaderSize + key_len, value_len);
   req.valid = true;
@@ -142,6 +142,7 @@ void FrameParser::discard_consumed() {
   if (pos_ == 0) {
     return;
   }
+  base_ += pos_;
   if (pos_ == buf_.size()) {
     buf_.clear();
   } else {
@@ -165,8 +166,12 @@ Response decode_response(const char* data, size_t len, size_t& consumed) {
     r.incomplete = true;
     return r;
   }
+  const uint8_t status = static_cast<uint8_t>(data[1]);
+  if (status > static_cast<uint8_t>(Status::Error)) {
+    return r;  // unknown status byte: corrupt frame, valid=false
+  }
   r.valid = true;
-  r.status = static_cast<Status>(static_cast<uint8_t>(data[1]));
+  r.status = static_cast<Status>(status);
   r.value = std::string_view(data + kResponseHeaderSize, value_len);
   consumed = kResponseHeaderSize + value_len;
   return r;

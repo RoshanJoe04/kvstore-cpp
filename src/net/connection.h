@@ -27,7 +27,8 @@ struct Connection {
   size_t out_sent = 0;
   bool await_writable = false;  // EPOLLOUT currently armed
 
-  bool want_close = false;      // QUIT: close after out drains
+  bool read_paused = false;     // output over high water: requests on hold
+  bool want_close = false;      // QUIT/EOF: close after out drains
   bool closed = false;          // reaped at end of the event batch
 };
 

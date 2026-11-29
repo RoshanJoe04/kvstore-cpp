@@ -83,6 +83,7 @@ class FrameParser {
   void reset() {
     buf_.clear();
     pos_ = 0;
+    base_ = 0;
     error_ = false;
     error_msg_.clear();
   }
@@ -95,6 +96,7 @@ class FrameParser {
   uint32_t max_value_len_;
   std::vector<char> buf_;
   size_t pos_ = 0;
+  uint64_t base_ = 0;  // stream offset of buf_[0] (bytes already discarded)
   bool error_ = false;
   std::string error_msg_;
 };
