@@ -39,7 +39,9 @@ void print_usage(const char* prog) {
       "  -h, --help                 show this help\n";
 }
 
-static unsigned parse_uint(const char* s, const char* flag) {
+// Returns false (after printing why) instead of exiting, so parse_args()
+// stays testable and main() owns the process exit code.
+static bool parse_uint(const char* s, const char* flag, unsigned& out) {
   char* end = nullptr;
   errno = 0;
   long long v = std::strtoll(s, &end, 10);
@@ -47,9 +49,10 @@ static unsigned parse_uint(const char* s, const char* flag) {
   if (end == s || *end != '\0' || v < 0 || errno == ERANGE ||
       static_cast<unsigned long long>(v) > UINT_MAX) {
     std::cerr << "kvserver: invalid value for " << flag << ": '" << s << "'\n";
-    std::exit(2);
+    return false;
   }
-  return static_cast<unsigned>(v);
+  out = static_cast<unsigned>(v);
+  return true;
 }
 
 bool parse_args(int argc, char** argv, Config& out) {
@@ -72,7 +75,8 @@ bool parse_args(int argc, char** argv, Config& out) {
   while ((c = getopt_long(argc, argv, "h", long_opts, nullptr)) != -1) {
     switch (c) {
       case 'p': {
-        const unsigned port = parse_uint(optarg, "--port");
+        unsigned port = 0;
+        if (!parse_uint(optarg, "--port", port)) return false;
         if (port > 65535) {  // would silently wrap when cast to uint16_t
           std::cerr << "kvserver: --port must be 0..65535, got " << port
                     << "\n";
@@ -85,7 +89,7 @@ bool parse_args(int argc, char** argv, Config& out) {
       case 't': {
         // Unbounded values overflowed later math (threads * 2 -> 0 shards,
         // static_cast<int>(threads) < 0) and crashed the server.
-        out.threads = parse_uint(optarg, "--threads");
+        if (!parse_uint(optarg, "--threads", out.threads)) return false;
         if (out.threads > kMaxThreads) {
           std::cerr << "kvserver: --threads must be 0.." << kMaxThreads
                     << ", got " << out.threads << "\n";
@@ -94,7 +98,7 @@ bool parse_args(int argc, char** argv, Config& out) {
         break;
       }
       case 's': {
-        out.shards = parse_uint(optarg, "--shards");
+        if (!parse_uint(optarg, "--shards", out.shards)) return false;
         if (out.shards > kMaxShards) {
           std::cerr << "kvserver: --shards must be 0.." << kMaxShards
                     << ", got " << out.shards << "\n";
@@ -115,9 +119,15 @@ bool parse_args(int argc, char** argv, Config& out) {
         }
         break;
       }
-      case 'i': out.fsync_interval_ms = parse_uint(optarg, "--fsync-interval-ms"); break;
-      case 'k': out.max_key_len = parse_uint(optarg, "--max-key-len"); break;
-      case 'v': out.max_value_len = parse_uint(optarg, "--max-value-len"); break;
+      case 'i':
+        if (!parse_uint(optarg, "--fsync-interval-ms", out.fsync_interval_ms)) return false;
+        break;
+      case 'k':
+        if (!parse_uint(optarg, "--max-key-len", out.max_key_len)) return false;
+        break;
+      case 'v':
+        if (!parse_uint(optarg, "--max-value-len", out.max_value_len)) return false;
+        break;
       case 'h': print_usage(argv[0]); std::exit(0);
       default: return false;
     }

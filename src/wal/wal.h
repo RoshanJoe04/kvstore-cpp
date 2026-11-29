@@ -102,6 +102,12 @@ class Writer {
   // True if the writer hit an unrecoverable file error (e.g. ENOSPC); all
   // further log_* calls are silent no-ops.
   bool broken() const noexcept { return broken_.load(std::memory_order_acquire); }
+
+  // Number of successful fdatasync() calls so far. Lets tests check that
+  // concurrent writers really share syncs (group commit).
+  uint64_t sync_count() const noexcept {
+    return syncs_.load(std::memory_order_relaxed);
+  }
   std::string error() const;  // copy: written by the flusher thread
 
  private:
@@ -130,6 +136,7 @@ class Writer {
 
   std::atomic<uint64_t> flushed_seq_{0};
   std::atomic<bool> broken_{false};
+  std::atomic<uint64_t> syncs_{0};
   std::string error_;  // guarded by mtx_
 };
 

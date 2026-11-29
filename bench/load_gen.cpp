@@ -21,6 +21,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -104,9 +105,12 @@ Pct percentiles(std::vector<uint64_t>& v) {
     return {-1, -1, -1, -1};
   }
   std::sort(v.begin(), v.end());
+  // Nearest-rank: the smallest sample with at least p*N samples <= it, i.e.
+  // index ceil(p*N) - 1 (clamped to the valid range).
   auto at = [&](double p) -> double {
-    const size_t i =
-        static_cast<size_t>(static_cast<double>(v.size() - 1) * p + 0.5);
+    const double rank = std::ceil(p * static_cast<double>(v.size()));
+    size_t i = rank < 1.0 ? 0 : static_cast<size_t>(rank) - 1;
+    if (i >= v.size()) i = v.size() - 1;
     return static_cast<double>(v[i]) / 1000.0;  // ns -> us
   };
   return {at(0.50), at(0.90), at(0.99), at(0.999)};
