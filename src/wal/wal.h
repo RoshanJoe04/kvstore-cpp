@@ -44,6 +44,9 @@ struct ReplayResult {
   // corrupted, or trailing garbage.
   uint64_t valid_end = 0;
   uint64_t records = 0;
+  // True when the file exists but could not be opened or read (EACCES, EMFILE,
+  // EIO, ...). valid_end is then meaningless: callers must NOT truncate.
+  bool io_error = false;
 };
 
 // Reads records sequentially, invoking cb per record, until EOF or the first

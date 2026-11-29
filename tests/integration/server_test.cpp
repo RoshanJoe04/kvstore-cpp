@@ -431,3 +431,72 @@ TEST_CASE("keys up to the configured limit are accepted", "[net]") {
   REQUIRE(r.status == Status::Ok);
   REQUIRE(r.value == "big-value");
 }
+
+namespace {
+
+// SETs `key` to a 4 MiB value and returns that value.
+std::string set_big_value(RawClient& c, const std::string& key) {
+  const std::string big(4 * 1024 * 1024, 'z');
+  std::vector<char> req;
+  encode_request(req, Opcode::Set, 0, key, big);
+  REQUIRE(c.send(req));
+  auto r = c.recv_response();
+  REQUIRE(r.valid);
+  REQUIRE(r.status == Status::Ok);
+  return big;
+}
+
+}  // namespace
+
+TEST_CASE("pipelined GETs of large values are throttled, not dropped",
+          "[net]") {
+  // 20 x 4 MiB = 80 MiB of replies to ~300 bytes of requests: the server used
+  // to close the connection (output cap) before sending a single byte.
+  TestServer ts(1);
+  REQUIRE(ts.ok);
+  RawClient c(ts.port());
+  REQUIRE(c.fd >= 0);
+  const std::string big = set_big_value(c, "big");
+
+  constexpr int kGets = 20;
+  std::vector<char> req;
+  for (int i = 0; i < kGets; ++i) {
+    encode_request(req, Opcode::Get, 0, "big", "");
+  }
+  encode_request(req, Opcode::Ping, 0, "", "");
+  REQUIRE(c.send(req));
+  for (int i = 0; i < kGets; ++i) {
+    auto r = c.recv_response();
+    REQUIRE(r.valid);
+    REQUIRE(r.status == Status::Ok);
+    REQUIRE(r.value.size() == big.size());
+  }
+  auto r = c.recv_response();
+  REQUIRE(r.valid);
+  REQUIRE(r.status == Status::Ok);
+}
+
+TEST_CASE("large replies are fully delivered after a half-close", "[net]") {
+  // The server used to close right after one best-effort send on EOF, so any
+  // reply that did not fit in the socket buffer was cut off mid-frame.
+  TestServer ts(1);
+  REQUIRE(ts.ok);
+  RawClient c(ts.port());
+  REQUIRE(c.fd >= 0);
+  const std::string big = set_big_value(c, "big");
+
+  constexpr int kGets = 8;
+  std::vector<char> req;
+  for (int i = 0; i < kGets; ++i) {
+    encode_request(req, Opcode::Get, 0, "big", "");
+  }
+  REQUIRE(c.send(req));
+  REQUIRE(::shutdown(c.fd, SHUT_WR) == 0);
+  for (int i = 0; i < kGets; ++i) {
+    auto r = c.recv_response();
+    REQUIRE(r.valid);
+    REQUIRE(r.status == Status::Ok);
+    REQUIRE(r.value.size() == big.size());
+  }
+  REQUIRE(c.wait_for_close());
+}

@@ -382,3 +382,55 @@ TEST_CASE("garbage tail after valid records is dropped on open", "[wal]") {
   REQUIRE(st.records == 2);
   REQUIRE(st.kv.at("keep") == "me");
 }
+
+TEST_CASE("replay reports I/O errors instead of an empty log", "[wal]") {
+  // A missing file is a fresh log, not an error.
+  const auto missing = tmp_path("missing");
+  ::unlink(missing.c_str());
+  REQUIRE_FALSE(replay(missing, nullptr).io_error);
+
+  // A path that opens but cannot be read (a directory -> EISDIR) must be
+  // reported, otherwise Writer::open would truncate the "empty" log.
+  const auto dir = tmp_path("is_a_dir");
+  REQUIRE(::mkdir(dir.c_str(), 0755) == 0);
+  const auto r = replay(dir, nullptr);
+  ::rmdir(dir.c_str());
+  REQUIRE(r.io_error);
+  REQUIRE(r.valid_end == 0);
+}
+
+TEST_CASE("records too large to replay are refused at append", "[wal]") {
+  const auto path = tmp_path("oversize");
+  FileCleanup fc(path);
+
+  Writer w(path, kv::FsyncPolicy::Never, 5);
+  std::string err;
+  REQUIRE(w.open(nullptr, &err));
+  // 9 + 0 + kMaxPayloadLen > kMaxPayloadLen: replay would treat it as
+  // corruption and truncate it away, so it must never be acknowledged.
+  const std::string huge(kv::wal::kMaxPayloadLen, 'x');
+  REQUIRE(w.append_set("", huge) == 0);
+  REQUIRE_FALSE(w.log_set("", huge));
+  // The writer stays healthy for normal records.
+  REQUIRE(w.log_set("small", "ok"));
+  w.close();
+
+  const ReplayState st = full_replay(path);
+  REQUIRE(st.records == 1);
+  REQUIRE(st.kv.at("small") == "ok");
+}
+
+TEST_CASE("interval policy with a zero interval still persists data", "[wal]") {
+  const auto path = tmp_path("interval0");
+  FileCleanup fc(path);
+  {
+    Writer w(path, kv::FsyncPolicy::Interval, 0);
+    std::string err;
+    REQUIRE(w.open(nullptr, &err));
+    for (int i = 0; i < 50; ++i) {
+      REQUIRE(w.log_set("k" + std::to_string(i), "v"));
+    }
+    w.close();
+  }
+  REQUIRE(full_replay(path).records == 50);
+}

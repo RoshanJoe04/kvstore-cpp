@@ -1,5 +1,6 @@
 #include "server/kv_handler.h"
 
+#include <algorithm>
 #include <cstdio>
 
 #include "version.h"
@@ -127,10 +128,16 @@ void KvHandler::do_stats(std::vector<char>* out) {
       wal_ != nullptr
           ? static_cast<unsigned long long>(wal_->flushed_seq())
           : 0ULL);
-  if (n > 0) {
-    protocol::encode_response(*out, protocol::Status::Ok,
-                              std::string_view(buf, static_cast<size_t>(n)));
+  if (n <= 0) {
+    // Always answer: a missing response leaves the client blocked forever.
+    protocol::encode_response(*out, protocol::Status::Error, "stats failed");
+    return;
   }
+  // snprintf returns the length it WOULD have written; clamp so a longer
+  // report can never read past the stack buffer.
+  const size_t len = std::min(static_cast<size_t>(n), sizeof(buf) - 1);
+  protocol::encode_response(*out, protocol::Status::Ok,
+                            std::string_view(buf, len));
 }
 
 }  // namespace kv
