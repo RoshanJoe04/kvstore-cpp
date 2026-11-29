@@ -119,8 +119,22 @@ The subtle requirement: **WAL order must equal apply order.** Two
 concurrent SETs of the same key that logged in order (A, B) but applied in
 order (B, A) would leave the map holding A while any replay produces B —
 silent divergence between pre-crash and post-crash state. `KvHandler`
-therefore serializes `{log, apply}` under a dedicated mutex. GETs remain
-fully parallel.
+therefore holds a dedicated mutex (`apply_mtx_`) around *append to the WAL
+queue + apply to the map*, which keeps the two orders identical, and waits
+for durability (`Writer::wait_durable`) only **after** releasing it. GETs
+remain fully parallel.
+
+Holding the mutex across the durability wait would also be correct, but
+under `fsync=always` it stops every other writer from enqueuing during a
+sync, so each SET pays for its own fdatasync and group commit never happens.
+An earlier version did exactly that. `tests/unit/regression_test.cpp` counts
+fdatasyncs for 320 concurrent SETs to keep it from returning.
+
+Trade-off: a write is visible to readers slightly before it is durable (as
+with Redis `appendfsync always`). If that sync fails, the client gets an
+error and the writer is marked broken, so every later write is refused. The
+stricter alternative, waiting first and then applying in log order through
+a ticket turnstile, was not needed for this project's contract.
 
 **Alternatives rejected:**
 - *Apply-then-log*: a crash between apply and log loses acknowledged data —
@@ -174,7 +188,7 @@ are additionally injected post-mortem in a third of cycles.
 | WAL seq | `atomic<uint64_t>` release/acquire | published post-fsync |
 | Conn adoption | mutex + vector + eventfd | acceptor → worker hand-off |
 | Stats | relaxed atomics | monotonic counters |
-| Handler apply | `std::mutex` | serializes {log, apply} only |
+| Handler apply | `std::mutex` | serializes {WAL append, apply}; released before the fsync wait |
 
 No lock is held across I/O except the WAL flusher's deliberate unlock around
 `write()/fdatasync()`, which exists precisely so slow disks don't stall
