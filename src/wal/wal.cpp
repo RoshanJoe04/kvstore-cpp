@@ -371,7 +371,9 @@ void Writer::flusher_loop() {
   // so a slow disk never blocks producers).
   auto sync_unlocked = [&]() -> bool {
     const bool ok = ::fdatasync(fd_) == 0;
-    if (!ok) {
+    if (ok) {
+      syncs_.fetch_add(1, std::memory_order_relaxed);
+    } else {
       fail("fdatasync failed");
     }
     unsynced_writes = false;

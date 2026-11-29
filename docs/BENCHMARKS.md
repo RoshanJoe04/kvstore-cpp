@@ -59,6 +59,12 @@ stays flat near 31k regardless of mix.
 | never    | 146 µs | 306 µs | 504 µs | 702 µs | 53,212 |
 | off (no WAL) | 115 µs | 128 µs | 168 µs | 332 µs | 67,825 |
 
+> **Note on the `always` row:** it was measured before the group-commit fix
+> in `KvHandler` (the handler used to hold its apply mutex across the
+> fdatasync wait, so writes could not share syncs). The fix's own
+> measurement was ~10k → ~26k SET/s and p50 1.58 → 0.53 ms with 16 writers under `fsync=always`; re-run
+> `scripts/run_bench.sh` for a fresh row.
+
 Reading the durability price ladder: turning the WAL off entirely buys ~27%
 more write throughput than `interval`; true per-write durability (`always`)
 costs ~66%. `interval` ≈ `never` here because group commit + a 10 ms window
