@@ -5,6 +5,23 @@ scratch: raw `epoll` networking (no boost::asio/libuv), a custom binary wire
 protocol, a sharded concurrent hash table, and a write-ahead log with three
 durability policies — benchmarked head-to-head against redis-server.
 
+![C++17](https://img.shields.io/badge/C%2B%2B-17-blue) ![Linux](https://img.shields.io/badge/platform-Linux-lightgrey) ![CMake](https://img.shields.io/badge/build-CMake-green)
+
+## Results at a glance
+
+Measured against redis-server 8.0.5 (RDB/AOF off) with the same load generator,
+8 worker threads, 64-byte values, synchronous round trips on loopback
+([full methodology](docs/BENCHMARKS.md)):
+
+| workload | kvstore | Redis | GET p50 (kvstore vs Redis) |
+|----------|--------:|------:|---------------------------:|
+| 95% reads | 66,732 ops/s | 31,164 ops/s | 115 µs vs 248 µs |
+| 50/50 | 53,236 ops/s | 31,184 ops/s | 115 µs vs 248 µs |
+| 5% reads | 37,221 ops/s | 31,413 ops/s | 110 µs vs 249 µs |
+
+Crash safety: 26 randomized SIGKILL/restart cycles confirm that every
+acknowledged write survives under `fsync=always`.
+
 ## Features
 
 - **Storage** — `ShardedMap`: N independent shards, each guarded by a
